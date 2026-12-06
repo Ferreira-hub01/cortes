@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+config.json
+dados/
+entrada/
+saida/
+backups/
+atualizacao_pendente/
+*.log
