@@ -1,0 +1,17 @@
+{
+  "version": "0.5.0",
+  "files": {
+    "app.py": {
+      "url": "https://raw.githubusercontent.com/Ferreira-hub01/cortes/28bc3c55cfdf42985540bc62652a97c66a22d5d9/releases/0.5.0/app.py",
+      "sha256": "6cfcff6626ec3c15c096c33309ba48305ea897fa821610131cccf0d88b6fb113"
+    },
+    "templates/index.html": {
+      "url": "https://raw.githubusercontent.com/Ferreira-hub01/cortes/28bc3c55cfdf42985540bc62652a97c66a22d5d9/releases/0.5.0/templates/index.html",
+      "sha256": "ffca9a959c79691ccfeb3221205584e35e65045f64ebd980a26a2053129acc2b"
+    },
+    "updater.py": {
+      "url": "https://raw.githubusercontent.com/Ferreira-hub01/cortes/28bc3c55cfdf42985540bc62652a97c66a22d5d9/releases/0.5.0/updater.py",
+      "sha256": "d83faeee85028862a92a93b3c069240852b6f83691f62e4bfea45f147c6d653f"
+    }
+  }
+}
