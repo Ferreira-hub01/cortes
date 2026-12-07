@@ -1,8 +1,24 @@
-# Cortes Studio 0.6.0
+# Cortes Studio 0.7.0
 
 Aplicativo local Windows/Python para transformar gravações em cortes verticais. Sem envio automático para redes sociais.
 
-## O que mudou
+## Novo: picos do chat
+
+Em cortes independentes, escolha **Chat + fala** para priorizar reação da audiência, ou **Somente fala** para pular a busca do histórico. Em Momentos de interesse do chat, Analisar / atualizar chat permite consultar os picos e usá-los como início de uma sequência. A preparação da fonte pode baixar a gravação, se ainda não estiver disponível.
+
+O replay público do YouTube é obtido pelo yt-dlp, quando disponível. Comentários publicados na página não são usados. Twitch, Kick e arquivos locais continuam pela fala; não há um conector de histórico de chat para essas fontes nesta versão. Sem replay ou em caso de restrição/erro, há aviso e o lote continua por transcrição.
+
+A contagem usa janelas de 15 segundos e compara cada janela com a mediana dos dois minutos de cada lado. Mensagens duplicadas são descartadas e cada autor contribui com no máximo duas mensagens por janela para o cálculo. Exige pelo menos cinco mensagens efetivas e três participantes; crescimento mínimo de 1,8 vezes sobre a referência local (piso de uma mensagem). Isso reduz o efeito de spam de uma conta, mas não identifica todos os bots nem determina se a reação é positiva.
+
+Os cortes de pico começam cerca de 25 segundos antes do centro da janela, duram até 45 segundos e não repetem intervalos já usados. Se faltarem picos, o restante vem da análise da fala. Sequências/continuações respeitam o início original e não são deslocadas pelo chat.
+
+O resumo mostra apenas o histórico recebido; replay incompleto ou vídeo reeditado pode afetar cobertura e sincronização. O download de chat tem limite de dois minutos, 100 MB e a análise até 500 mil mensagens. Em caso de limite, não apresenta o arquivo truncado como análise completa: usa a fala. O resumo é reaproveitado; botão Analisar / atualizar força uma nova busca. Falhas ficam em cache por uma hora. A primeira consulta pode aumentar a espera.
+
+O arquivo temporário do chat é removido após análise. Somente contagens agregadas, intervalos e indicadores dos picos são preservados; nomes, textos e identificadores dos participantes não são gravados no resumo.
+
+Validação: parser/seleção e integração testados com históricos sintéticos no formato NDJSON do yt-dlp, incluindo spam, duplicatas, fluxo constante, ausência de replay, cache e continuação. A disponibilidade do replay real de cada live ainda depende do YouTube e deve ser confirmada no app.
+
+## Melhorias da versão 0.6.0
 - Quantidade de 1 a 10, independente da modalidade: momentos independentes ou sequência.
 - Gerar continuação em cada corte: retoma exatamente no fim do vídeo e mantém formato, marca e numeração. Se uma série já foi continuada, use a última parte.
 - Análise por blocos de até 180 segundos, interrompida quando já há candidatos suficientes. O primeiro lote não precisa esperar a transcrição de toda a live.

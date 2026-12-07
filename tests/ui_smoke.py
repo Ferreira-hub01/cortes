@@ -21,6 +21,10 @@ with tempfile.TemporaryDirectory() as d:
    page.locator('#saveMark').click();page.wait_for_function("document.querySelector('#toast').textContent==='Salvo'");page.wait_for_timeout(100);assert json.loads(app.CFG.read_text())['render']['position']=='bottom-left'
    page.get_by_text('Adicionar streamer',exact=True).click();page.locator('#name').fill('Streamer teste');page.locator('#newProfile').click();page.wait_for_function("document.querySelector('#profile').selectedOptions[0].textContent==='Streamer teste'");assert json.loads(app.CFG.read_text())['profiles'][-1]['name']=='Streamer teste'
    assert page.evaluate("localDate('2026-12-06 22:45:01')").endswith('19:45:01')
+   report={'status':'pronto','message':'Picos calculados no histórico recebido.','messages':100,'first_message':0,'last_message':600,'peaks':[{'time':307.5,'messages':20,'participants':10,'ratio':4}]}
+   with app.db() as c:c.execute('UPDATE jobs SET chat_summary=? WHERE id=1',(json.dumps(report),))
+   page.get_by_text('Momentos de interesse do chat',exact=True).click();page.get_by_text('00:05:07 · 20 mensagens / 15 s',exact=True).wait_for();page.get_by_role('button',name='Usar este momento em sequência',exact=True).click();assert page.locator('#start').input_value()=='282';assert page.locator('#mode').input_value()=='series';assert page.locator('#criterion').is_disabled();page.locator('#mode').select_option('highlights');page.locator('#criterion').select_option('speech')
+
    page.locator('#count').select_option('7');assert page.locator('#generate').inner_text()=='Gerar 7 corte(s)'
    page.screenshot(path=str(root/'desktop.png'),full_page=True)
    page.get_by_text('Continuar este corte',exact=True).click();page.get_by_label('Quantidade de partes adicionais',exact=True).select_option('4');page.get_by_role('button',name='Gerar continuação',exact=True).click();page.wait_for_function("document.querySelector('#sourceState').textContent.includes('fila')");req=json.loads((app.DATA/'1'/'request.json').read_text());assert req['count']==4 and req['part']==2 and req['start']==25

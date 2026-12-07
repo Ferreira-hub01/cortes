@@ -11,7 +11,7 @@ for name in ('entrada','saida'): (ROOT/name).mkdir(exist_ok=True)
 TOKEN=secrets.token_urlsafe(32)
 STOP=threading.Event(); WAKE=threading.Event(); MODEL=None; MODEL_NAME=None
 PROGRESS={}; PROGRESS_LOCK=threading.RLock(); CONFIG_LOCK=threading.RLock(); UPDATE_REQUEST=threading.Event()
-VERSION='0.6.0'
+VERSION='0.7.0'
 CFG=ROOT/'config.json'
 DEFAULT={'channel_id':'UCnYjd7cPNluC7Hi9AZrBNMw','monitor':False,'paused':False,'poll_minutes':30,'max_sources_per_day':1,'clips_per_video':3,'model':'small','max_source_minutes':30,'source_credit':'LOUD Coringa · @LOUDCoringa','permission':'Autorização informada pelo usuário; condições não verificadas pelo aplicativo.'}
 if not CFG.exists(): CFG.write_text(json.dumps(DEFAULT,ensure_ascii=False,indent=2),encoding='utf-8')
@@ -32,8 +32,9 @@ def init():
   c.executescript('CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, source TEXT UNIQUE, title TEXT, status TEXT, error TEXT DEFAULT "", created TEXT DEFAULT CURRENT_TIMESTAMP, started TEXT); CREATE TABLE IF NOT EXISTS clips(id INTEGER PRIMARY KEY, job INTEGER, file TEXT UNIQUE, title TEXT, start REAL, end REAL, status TEXT DEFAULT "revisao"); CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, time TEXT DEFAULT CURRENT_TIMESTAMP, role TEXT, message TEXT);')
   cols={r[1] for r in c.execute('PRAGMA table_info(jobs)')}
   if 'profile_id' not in cols:c.execute("ALTER TABLE jobs ADD COLUMN profile_id TEXT DEFAULT 'default'")
+  if 'chat_summary' not in cols:c.execute("ALTER TABLE jobs ADD COLUMN chat_summary TEXT DEFAULT '{}'")
   columns={r[1] for r in c.execute('PRAGMA table_info(clips)')}
-  for name,definition in [('render_json',"TEXT DEFAULT '{}'"),('series_id',"TEXT DEFAULT ''"),('part','INTEGER DEFAULT 0')]:
+  for name,definition in [('render_json',"TEXT DEFAULT '{}'"),('series_id',"TEXT DEFAULT ''"),('part','INTEGER DEFAULT 0'),('chat_evidence',"TEXT DEFAULT '{}'")]:
    if name not in columns:c.execute(f'ALTER TABLE clips ADD COLUMN {name} {definition}')
   c.execute("UPDATE jobs SET status='interrompido',error='Execução interrompida. Selecione a gravação e gere novamente.' WHERE status IN ('baixando','transcrevendo','editando','preparando')")
 def log(role,message):
@@ -281,9 +282,9 @@ def render_run(args,cwd,duration,callback=None):
    proc.stdout.close()
 
 def queue_request(body):
- action=body['action'];count=int(body.get('count',3));mode='prepare' if action=='prepare' else body.get('mode','highlights')
+ action=body['action'];count=int(body.get('count',3));mode='chat' if action=='analyze_chat' else ('prepare' if action=='prepare' else body.get('mode','highlights'))
  start=float(body.get('start',0));seconds=int(body.get('seconds',45));speed=body.get('speed',config()['speed'])
- if not 1<=count<=10 or mode not in ('highlights','series','prepare') or not math.isfinite(start) or not 0<=start<=86400 or not 15<=seconds<=120 or speed not in ('fast','quality'):raise ValueError('Escolha 1 a 10 vídeos e duração de 15 a 120 segundos.')
+ if not 1<=count<=10 or mode not in ('highlights','series','prepare','chat') or not math.isfinite(start) or not 0<=start<=86400 or not 15<=seconds<=120 or speed not in ('fast','quality'):raise ValueError('Escolha 1 a 10 vídeos e duração de 15 a 120 segundos.')
  options=validate_render(body.get('render',{}));sid='';part=1
  with db() as c:
   c.execute('BEGIN IMMEDIATE')
@@ -300,11 +301,11 @@ def queue_request(body):
   row=c.execute('SELECT status FROM jobs WHERE id=?',(j,)).fetchone()
   if not row or row['status'] not in ('revisao','erro','interrompido','aguardando'):raise ValueError('Aguarde a conclusão do trabalho desta gravação.')
   folder=DATA/str(j);folder.mkdir(exist_ok=True)
-  atomic_json(folder/'request.json',{'mode':mode,'count':count,'start':start,'seconds':seconds,'speed':speed,'render':options,'series_id':sid,'part':part})
+  atomic_json(folder/'request.json',{'mode':mode,'count':count,'start':start,'seconds':seconds,'speed':speed,'render':options,'series_id':sid,'part':part,'use_chat':bool(body.get('use_chat',True)),'refresh_chat':action=='analyze_chat'})
   c.execute("UPDATE jobs SET status='fila',error='' WHERE id=?",(j,))
  with PROGRESS_LOCK:PROGRESS.pop(j,None)
  progress(j,'fila',None,detail='Aguardando o trabalho anterior',total=count,completed=0)
- WAKE.set();return {'ok':True,'message':'Pedido na fila: '+str(count)+' vídeo(s).' if mode!='prepare' else 'Fonte na fila para preparar prévia.'}
+ WAKE.set();return {'ok':True,'message':'Análise de chat na fila.' if mode=='chat' else ('Pedido na fila: '+str(count)+' vídeo(s).' if mode!='prepare' else 'Fonte na fila para preparar prévia.')}
 
 def transcribe_window(source,folder,start,end,speed,j):
  global MODEL,MODEL_NAME
@@ -341,6 +342,120 @@ def continuous_cuts(segments,start,seconds,count,duration):
   cursor=end
  return cuts
 
+CHAT_SCHEMA=1
+CHAT_WINDOW=15
+CHAT_DOWNLOAD_TIMEOUT=120
+CHAT_MAX_BYTES=100_000_000
+
+def parse_chat_replay(path,duration):
+ """Read yt-dlp NDJSON replay; retain only aggregate counts, never message text/authors."""
+ import statistics
+ if not math.isfinite(duration) or duration<=0:raise ValueError('Duração inválida para analisar chat.')
+ bins={};seen=set();salt=secrets.token_bytes(16);total=0;ignored=0;first=None;last=None
+ def renderers(node,depth=0):
+  if depth>12:return
+  if isinstance(node,dict):
+   for k,v in node.items():
+    if k in ('liveChatTextMessageRenderer','liveChatPaidMessageRenderer') and isinstance(v,dict):yield v
+    elif isinstance(v,(dict,list)):yield from renderers(v,depth+1)
+  elif isinstance(node,list):
+   for v in node:yield from renderers(v,depth+1)
+ if path.stat().st_size>CHAT_MAX_BYTES:raise ValueError('Histórico de chat acima do limite de análise.')
+ with path.open('r',encoding='utf-8') as f:
+  for line in f:
+   if len(line)>2_000_000:ignored+=1;continue
+   try:
+    data=json.loads(line);replay=data.get('replayChatItemAction',{})
+    timestamp=float(replay['videoOffsetTimeMsec'])/1000
+    if not math.isfinite(timestamp) or not 0<=timestamp<duration:continue
+   except (ValueError,KeyError,TypeError,AttributeError):ignored+=1;continue
+   for item in renderers(replay.get('actions',[])):
+    mid=str(item.get('id') or hashlib.sha256(json.dumps([timestamp,item],sort_keys=True).encode()).hexdigest())
+    if mid in seen:continue
+    if len(seen)>=500_000:raise ValueError('Chat excede 500 mil mensagens; análise interrompida sem usar amostra truncada.')
+    seen.add(mid);total+=1;first=timestamp if first is None else min(first,timestamp);last=timestamp if last is None else max(last,timestamp)
+    author=str(item.get('authorExternalChannelId') or 'desconhecido')
+    key=hashlib.sha256(salt+author.encode()).hexdigest()[:24]
+    b=bins.setdefault(int(timestamp//CHAT_WINDOW),{'raw':0,'authors':collections.Counter()});b['raw']+=1;b['authors'][key]+=1
+ n=max(1,math.ceil(duration/CHAT_WINDOW));counts=[0]*n
+ for i,b in bins.items():counts[i]=sum(min(v,2) for v in b['authors'].values())
+ peaks=[]
+ for i,b in bins.items():
+  # Local median avoids favouring the busiest hours just because their audience is larger.
+  neighbours=[counts[k] for k in range(max(0,i-8),min(n,i+9)) if k!=i]
+  baseline=float(statistics.median(neighbours)) if neighbours else 0
+  effective=counts[i];unique=len(b['authors']);ratio=effective/max(baseline,1)
+  if effective<5 or unique<3 or ratio<1.8:continue
+  score=(effective-baseline)/math.sqrt(baseline+1)*math.log2(unique+1)
+  peaks.append({'time':round(min(duration-.1,i*CHAT_WINDOW+CHAT_WINDOW/2),1),'window_start':i*CHAT_WINDOW,'messages':b['raw'],'effective':effective,'participants':unique,'baseline':round(baseline,1),'ratio':round(ratio,1),'score':round(score,2)})
+ # Suppress adjacent bins that belong to the same burst.
+ selected=[]
+ for p in sorted(peaks,key=lambda p:p['score'],reverse=True):
+  if all(abs(p['time']-old['time'])>=45 for old in selected):selected.append(p)
+  if len(selected)>=100:break
+ return {'schema':CHAT_SCHEMA,'status':'pronto' if selected else 'sem_picos','message':'Picos calculados no histórico recebido.' if selected else 'Histórico recebido, mas sem picos suficientemente distintos; será usada a fala.','messages':total,'window_seconds':CHAT_WINDOW,'first_message':first,'last_message':last,'ignored_lines':ignored,'peaks':selected}
+
+def download_chat_replay(url,directory,j):
+ """Bounded subprocess: a missing/blocked replay must not block video production indefinitely."""
+ args=[sys.executable,'-m','yt_dlp','--skip-download','--write-subs','--sub-langs','live_chat','--sub-format','json','--no-write-auto-subs','--no-playlist','--socket-timeout','15','--retries','1','--fragment-retries','1','--quiet','--no-warnings','-o',str(directory/'chat.%(ext)s'),url]
+ with tempfile.TemporaryFile() as output:
+  proc=subprocess.Popen(args,stdout=output,stderr=output);started=time.monotonic()
+  try:
+   while proc.poll() is None:
+    if time.monotonic()-started>CHAT_DOWNLOAD_TIMEOUT:raise TimeoutError('Chat demorou mais de 2 minutos; análise da fala será usada.')
+    size=0
+    for p in directory.iterdir():
+     try:
+      if p.is_file():size+=p.stat().st_size
+     except FileNotFoundError:pass
+    if size>CHAT_MAX_BYTES:raise ValueError('Histórico de chat excedeu o limite de tamanho.')
+    if STOP.wait(.3):raise RuntimeError('Programa encerrado durante a busca do chat.')
+   if proc.returncode:raise RuntimeError('Não foi possível obter o replay público do chat. A plataforma pode restringir este histórico.')
+  finally:
+   if proc.poll() is None:proc.kill();proc.wait()
+ paths=list(directory.glob('*.live_chat.json'))
+ return paths[0] if paths else None
+
+def chat_summary(job,folder,duration,force=False):
+ cache=folder/'chat-resumo.json'
+ if cache.exists() and not force:
+  try:
+   cached=json.loads(cache.read_text(encoding='utf-8'))
+   if cached.get('schema')==CHAT_SCHEMA and cached.get('source')==job['source'] and cached.get('duration')==duration and (cached.get('status') in ('pronto','sem_picos') or time.time()-cached.get('checked_at',0)<3600):
+    save_chat_summary(job['id'],cached);return cached
+  except (ValueError,OSError):pass
+ hostname=urllib.parse.urlparse(job['source']).hostname
+ if hostname not in ('youtube.com','www.youtube.com','m.youtube.com','youtu.be'):
+  report={'status':'indisponivel','message':'Replay automático do chat disponível nesta versão apenas para links de gravações do YouTube. Será usada a fala.','peaks':[]}
+ else:
+  progress(job['id'],'chat',None,detail='Buscando replay público do chat (limite de 2 min).')
+  try:
+   with tempfile.TemporaryDirectory(prefix='chat-',dir=folder) as d:
+    path=download_chat_replay(job['source'],Path(d),job['id'])
+    if path:
+     progress(job['id'],'chat',None,detail='Comparando atividade local e filtrando repetições.')
+     report=parse_chat_replay(path,duration)
+    else:report={'status':'indisponivel','message':'Esta gravação não disponibilizou replay do chat. Será usada a fala.','peaks':[]}
+  except Exception as e:report={'status':'indisponivel','message':str(e)[:400],'peaks':[]}
+ report.update(schema=CHAT_SCHEMA,source=job['source'],duration=duration,checked_at=time.time())
+ atomic_json(cache,report)
+ save_chat_summary(job['id'],report)
+ log('Pesquisador','Chat: '+report['message']);return report
+
+def save_chat_summary(j,report):
+ compact={k:v for k,v in report.items() if k not in ('source','duration','peaks')};compact['peaks']=report['peaks'][:10]
+ with db() as c:c.execute('UPDATE jobs SET chat_summary=? WHERE id=?',(json.dumps(compact,ensure_ascii=False),j))
+
+def cuts_from_chat(report,used,count,duration):
+ result=[]
+ for peak in report.get('peaks',[]):
+  start=max(0,math.floor(peak['time']-25));end=min(duration,start+45)
+  if end-start<18 or not all(end<=u['start'] or start>=u['end'] for u in [*used,*result]):continue
+  result.append({'start':start,'end':end,'chat':peak,'text':''})
+  if len(result)>=count:break
+ return result
+
+
 def process(job):
  j=job['id'];cfg=config();credit=profile(job['profile_id'])['credit'];folder=DATA/str(j);folder.mkdir(exist_ok=True)
  if not shutil.which('ffmpeg') or not shutil.which('ffprobe'):raise RuntimeError('Instale FFmpeg e reabra o programa.')
@@ -375,6 +490,13 @@ def process(job):
  if not any(s['codec_type']=='audio' for s in info['streams']):raise RuntimeError('Vídeo sem áudio.')
  if request.get('mode')=='prepare':
   request_path.unlink(missing_ok=True);status(j,'aguardando');progress(j,'concluido',100,detail='Prévia pronta; escolha formato e gere os cortes.');return
+ report={'peaks':[]}
+ if request.get('mode')=='chat' or (request.get('mode')=='highlights' and request.get('use_chat',True)):
+  report=chat_summary(job,folder,duration,request.get('refresh_chat',False))
+ if request.get('mode')=='chat':
+  request_path.unlink(missing_ok=True)
+  with db() as c:has_clips=c.execute('SELECT 1 FROM clips WHERE job=? LIMIT 1',(j,)).fetchone()
+  status(j,'revisao' if has_clips else 'aguardando');progress(j,'concluido',100,detail=report['message'],total=0,completed=0);return
  with db() as c:used=[dict(x) for x in c.execute('SELECT start,end FROM clips WHERE job=?',(j,))]
  series=request['mode']=='series';start=request.get('start',0) if series else 0;seconds=request.get('seconds',45)
  if start>=duration:raise RuntimeError('O ponto inicial está depois do fim da gravação.')
@@ -384,14 +506,19 @@ def process(job):
   if not full.exists():segments=transcribe_window(source,folder,start,min(duration,start+count*seconds),speed,j)
   cuts=continuous_cuts(segments,start,seconds,count,duration)
  else:
-  cuts=candidates(segments,count,used) if full.exists() else []
+  chatcuts=cuts_from_chat(report,used,count,duration)
+  for cut in chatcuts:
+   window=segments if full.exists() else transcribe_window(source,folder,cut['start'],cut['end'],speed,j)
+   cut['_segments']=window
+   cut['text']=' '.join(x['text'].strip() for x in window if x['end']>cut['start'] and x['start']<cut['end']) or 'Momento de reação do chat — sem fala detectada'
+  remaining=count-len(chatcuts);speechcuts=candidates(segments,remaining,[*used,*chatcuts]) if full.exists() and remaining else []
   cursor=0
-  while len(cuts)<count and not full.exists() and cursor<duration:
+  while len(speechcuts)<remaining and not full.exists() and cursor<duration:
    end=min(duration,cursor+180)
-   # A block fully covered by existing clips cannot provide a new nonoverlapping cut.
    covered=any(x['start']<=cursor and x['end']>=end for x in used)
    if not covered:segments.extend(transcribe_window(source,folder,cursor,end,speed,j))
-   cuts=candidates(segments,count,used);cursor=end
+   speechcuts=candidates(segments,remaining,[*used,*chatcuts]);cursor=end
+  cuts=chatcuts+speechcuts
  if not cuts:raise RuntimeError('Sem novos trechos elegíveis nesta gravação. Escolha outra fonte ou uma sequência manual.')
  if len(cuts)<count:log('Editor',f'Material suficiente para {len(cuts)} de {count} cortes solicitados.')
  sid=request.get('series_id') or ('serie-'+secrets.token_hex(6) if series else '');first=request.get('part',1);batch=secrets.token_hex(5)
@@ -400,12 +527,12 @@ def process(job):
   part=first+i if series else 0
   progress(j,'editando',0,detail=f'Corte {i+1}/{len(cuts)}',unit=str(i),total=len(cuts),requested=count,completed=i,clip_index=i+1)
   def on_frame(pc):progress(j,'editando',pc,detail=f'Corte {i+1}/{len(cuts)}',unit=str(i),total=len(cuts),completed=i,clip_index=i+1)
-  out=render(source,segments,cut,ROOT/'saida'/f'{j:04d}_{batch}_{i+1}',options['watermark']+(f' · Parte {part}' if series else ''),options,on_frame)
+  out=render(source,cut.get('_segments',segments),cut,ROOT/'saida'/f'{j:04d}_{batch}_{i+1}',options['watermark']+(f' · Parte {part}' if series else ''),options,on_frame)
   title=(f'Parte {part} — ' if series else '')+' '.join(cut['text'].split()[:12])
-  context={'text':cut['text'],'source':job['source'],'credit':credit,'series':series,'part':part,'render':options}
+  context={'text':cut['text'],'source':job['source'],'credit':credit,'series':series,'part':part,'render':options,'chat':cut.get('chat',{})}
   atomic_json(out.parent/'contexto.json',context)
   with db() as c:
-   cur=c.execute('INSERT INTO clips(job,file,title,start,end,render_json,series_id,part) VALUES (?,?,?,?,?,?,?,?)',(j,str(out.relative_to(ROOT/'saida')),title,cut['start'],cut['end'],json.dumps(options),sid,part));cid=cur.lastrowid
+   cur=c.execute('INSERT INTO clips(job,file,title,start,end,render_json,series_id,part,chat_evidence) VALUES (?,?,?,?,?,?,?,?,?)',(j,str(out.relative_to(ROOT/'saida')),title,cut['start'],cut['end'],json.dumps(options),sid,part,json.dumps(cut.get('chat',{}))));cid=cur.lastrowid
   make_post(cid,'TikTok')
   progress(j,'editando',100,detail=f'Corte {i+1}/{len(cuts)} pronto',unit=str(i),completed=i+1)
  request_path.unlink(missing_ok=True);status(j,'revisao');progress(j,'concluido',100,detail=f'{len(cuts)} de {count} corte(s) prontos para revisão.',completed=len(cuts),total=len(cuts))
@@ -510,7 +637,7 @@ class Handler(BaseHTTPRequestHandler):
     url=normalize_url(body['url']);add(url,'Gravação '+url.rsplit('/',1)[-1])
    elif action=='caption':
     return self.send(make_post(int(body['id']),body['network'],body.get('topic',''),body.get('variant',0)))
-   elif action in ('generate','prepare','continue'):
+   elif action in ('generate','prepare','continue','analyze_chat'):
     return self.send(queue_request(body))
    elif action=='retry':
     with db() as c:c.execute("UPDATE jobs SET status='fila',error='' WHERE id=? AND status IN ('erro','interrompido')",(int(body['id']),))
