@@ -11,7 +11,7 @@ for name in ('entrada','saida'): (ROOT/name).mkdir(exist_ok=True)
 TOKEN=secrets.token_urlsafe(32)
 STOP=threading.Event(); WAKE=threading.Event(); MODEL=None; MODEL_NAME=None
 PROGRESS={}; PROGRESS_LOCK=threading.RLock(); CONFIG_LOCK=threading.RLock(); UPDATE_REQUEST=threading.Event()
-VERSION='0.7.0'
+VERSION='0.8.0'
 CFG=ROOT/'config.json'
 DEFAULT={'channel_id':'UCnYjd7cPNluC7Hi9AZrBNMw','monitor':False,'paused':False,'poll_minutes':30,'max_sources_per_day':1,'clips_per_video':3,'model':'small','max_source_minutes':30,'source_credit':'LOUD Coringa · @LOUDCoringa','permission':'Autorização informada pelo usuário; condições não verificadas pelo aplicativo.'}
 if not CFG.exists(): CFG.write_text(json.dumps(DEFAULT,ensure_ascii=False,indent=2),encoding='utf-8')
@@ -135,6 +135,9 @@ def captions(segments,start,end,path,credit,options=None):
  o['mark_size']=min(o['mark_size'],max(12,int((720-2*o['margin'])/max(1,len(credit)*.6))))
  alpha=round(255*(1-o['opacity']/100))
  if credit:lines.append(f'Dialogue: 0,0:00:00.00,{ass_time(end-start)},Credit,,0,0,0,,'+f'{{\\an{align}\\pos({x},{y})\\fs{o["mark_size"]}\\1a&H{alpha:02X}&}}'+clean(credit))
+ if o['presentation']=='hook':
+  title=hook_text(segments,start,end,o['hook'])
+  lines.append('Dialogue: 1,0:00:00.00,'+ass_time(end-start)+',Default,,0,0,0,,{\\an5\\pos(360,90)\\fs32}'+r'\N'.join(clean(t) for t in hook_lines(title)))
  for s in segments:
   words=[w for w in s.get('words',[]) if w['end']>start and w['start']<end]
   for i in range(0,len(words),5):
@@ -159,22 +162,39 @@ def validate_render(o):
  if position not in ('top-left','top-right','bottom-left','bottom-right','center'):raise ValueError('Posição inválida')
  size=int(o.get('mark_size',30));opacity=int(o.get('opacity',65));margin=int(o.get('margin',60))
  if not 18<=size<=48 or not 15<=opacity<=100 or not 20<=margin<=180:raise ValueError('Ajustes da marca fora do limite')
- return {'position':position,'mark_size':size,'opacity':opacity,'margin':margin,'layout':layout,'watermark':mark,'cam':box(o.get('cam',[0,0,.3,.3])),'game':box(o.get('game',[0,0,1,1]))}
+ mode=o.get('presentation','complete')
+ if mode not in ('complete','hook'):raise ValueError('Apresentação inválida')
+ hook=' '.join(str(o.get('hook','')).split())
+ if len(hook)>80:raise ValueError('Frase: máximo de 80 caracteres')
+ return {'presentation':mode,'hook':hook,'position':position,'mark_size':size,'opacity':opacity,'margin':margin,'layout':layout,'watermark':mark,'cam':box(o.get('cam',[0,0,.3,.3])),'game':box(o.get('game',[0,0,1,1]))}
 
 def layout_graph(o):
  def crop(box):
   x,y,w,h=box
   return f'crop=trunc(iw*{w}/2)*2:trunc(ih*{h}/2)*2:trunc(iw*{x}/2)*2:trunc(ih*{y}/2)*2'
- def fill(w,h):return f'scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1'
+ def fit(w,h):return f'scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x101722,setsar=1'
  mode=o['layout'];cam=crop(o['cam']);game=crop(o['game'])
+ band=180 if o.get('presentation')=='hook' else 0
+ height=1280-band
  if mode=='blur':
-  g='[0:v]split=2[bg][fg];[bg]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,boxblur=20:2[back];[fg]scale=720:1000:force_original_aspect_ratio=decrease[front];[back][front]overlay=(W-w)/2:(H-h)/2[base]'
+  g=f'[0:v]split=2[bg][fg];[bg]scale=720:{height}:force_original_aspect_ratio=increase,crop=720:{height},boxblur=20:2[back];[fg]scale=720:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2[front];[back][front]overlay=(W-w)/2:(H-h)/2[content]'
  elif mode in ('split50','split30'):
-  h=640 if mode=='split50' else 384
-  g=f'[0:v]split=2[c][g];[c]{cam},{fill(720,h)}[top];[g]{game},{fill(720,1280-h)}[bottom];[top][bottom]vstack=inputs=2[base]'
- elif mode=='pip':g=f'[0:v]split=2[c][g];[g]{game},{fill(720,1280)}[back];[c]{cam},{fill(250,250)}[front];[back][front]overlay=40:150[base]'
- else:g=f'[0:v]{game},{fill(720,1280)}[base]'
- return g+';[base]setsar=1,ass=legendas.ass[v]'
+  h=(height//2 if mode=='split50' else int(height*.3)//2*2)
+  g=f'[0:v]split=2[c][g];[c]{cam},{fit(720,h)}[top];[g]{game},{fit(720,height-h)}[bottom];[top][bottom]vstack=inputs=2[content]'
+ elif mode=='pip':g=f'[0:v]split=2[c][g];[g]{game},{fit(720,height)}[back];[c]{cam},{fit(250,250)}[front];[back][front]overlay=40:150[content]'
+ else:g=f'[0:v]{game},{fit(720,height)}[content]'
+ return g+f';[content]pad=720:1280:0:{band}:color=0x101722,setsar=1,ass=legendas.ass[v]'
+
+def hook_text(segments,start,end,custom=''):
+ if custom:return custom
+ text=' '.join(w['word'].strip() for s in segments for w in s.get('words',[]) if w['end']>start and w['start']<end)
+ text=' '.join(text.split())
+ if len(text)>80:text=text[:77].rsplit(' ',1)[0]+'…'
+ return text or 'Veja este momento da live'
+
+def hook_lines(text):
+ import textwrap
+ return textwrap.wrap(text,width=26,break_long_words=True,break_on_hyphens=False)[:4]
 
 def source_for(j):
  with db() as c:row=c.execute('SELECT source FROM jobs WHERE id=?',(j,)).fetchone()

@@ -69,3 +69,7 @@ Links públicos HTTPS com extrator específico do yt-dlp. Não há garantia de f
 Testes cobrem renderização real dos cinco formatos, posições da marca, API de revisão, limites, sequência e continuação, preservação de configuração, cache e parada por blocos (modelo simulado), progresso, migração e integridade do atualizador. Teste de interface em Chromium cobre seleção, prévia, legendas, quantidade, continuação, fuso de Brasília, preservação de edição ao chegar novo corte e largura mobile.
 
 Não foi medido tempo de transcrição no computador do usuário. O código continua exigindo revisão humana de contexto, legenda e enquadramento.
+
+
+### Versão 0.8.0 — enquadramento completo
+Todos os formatos preservam as laterais da área escolhida, com ajuste proporcional e preenchimento do espaço restante. “Imagem completa + frase” reserva uma faixa de 180 pixels no topo; a frase personalizada tem até 80 caracteres. Sem texto personalizado, usa um trecho da fala do próprio corte, sem prometer análise semântica ou viralização. A prévia mostra texto ilustrativo até existir a transcrição. Nos formatos de webcam separada, selecione a webcam na imagem antes de gerar. A webcam já gravada sobre o jogo não pode ser removida recuperando o conteúdo oculto: selecione uma área que a exclua se desejar, ciente de que essa área será recortada. Cortes antigos continuam preservados; gere novos para aplicar o ajuste.
