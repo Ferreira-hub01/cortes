@@ -36,9 +36,9 @@ class Features(unittest.TestCase):
      self.assertEqual(post({'action':'restore','id':1})[0],200)
      with app.db() as c:self.assertEqual(c.execute('SELECT status FROM clips').fetchone()[0],'revisao')
      for network in ('TikTok','Instagram','YouTube'):
-      code,result=post({'action':'caption','id':1,'network':network,'topic':'Jogada no GTA'});self.assertEqual(code,200);self.assertIn('#JogadanoGTA',result['hashtags']);self.assertIn('Fonte:',result['caption']);self.assertTrue((folder/('postagem-'+network.lower()+'.txt')).exists())
-     self.assertEqual(post({'action':'generate','id':1,'count':20,'render':{'layout':'split50','watermark':'teste'}})[0],200)
-     request=json.loads((app.DATA/'1'/'request.json').read_text());self.assertEqual(request['count'],3);self.assertEqual(request['render']['watermark'],'@teste');self.assertEqual(post({'action':'generate','id':1})[0],400)
+      code,result=post({'action':'caption','id':1,'network':network,'topic':'Jogada no GTA'});self.assertEqual(code,200);self.assertIn('#JogadanoGTA',result['hashtags']);self.assertIn('Créditos:',result['caption']);self.assertTrue((folder/('postagem-'+network.lower()+'.txt')).exists())
+     self.assertEqual(post({'action':'generate','id':1,'count':5,'render':{'layout':'split50','watermark':'teste'}})[0],200)
+     request=json.loads((app.DATA/'1'/'request.json').read_text());self.assertEqual(request['count'],5);self.assertEqual(request['render']['watermark'],'@teste');self.assertEqual(post({'action':'generate','id':1})[0],400)
     finally:server.shutdown();server.server_close();thread.join()
    finally:app.ROOT,app.DATA,app.CFG=old
 if __name__=='__main__':unittest.main()

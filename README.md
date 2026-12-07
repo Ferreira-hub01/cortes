@@ -1,41 +1,55 @@
-# Cortes Studio 0.5.0
+# Cortes Studio 0.6.0
 
-## Atualizar a instalação existente
-1. Feche a janela preta do Cortes Studio.
-2. Coloque ATUALIZAR-CORTES-050.py na pasta cortes_studio, ao lado de app.py.
-3. Abra o atualizador com Python. Ele cria backup do código e preserva config.json, dados, entrada e saida.
-4. Abra INICIAR.bat e atualize a página do navegador (Ctrl+F5).
+Aplicativo local Windows/Python para transformar gravações em cortes verticais. Sem envio automático para redes sociais.
 
-## Usar
-1. Adicione o link individual de uma gravação pública ou um MP4 à pasta entrada.
-2. Escolha a gravação no seletor. Adicionar uma fonte não inicia automaticamente cortes.
-3. Use Baixar / preparar prévia. Aguarde a fonte ficar aguardando.
-4. Escolha um dos cinco formatos e informe seu @, opcional. Salvar meu @ preserva a preferência.
-5. Em Ajustar webcam e jogo, carregue um quadro, escolha Webcam e arraste um retângulo. Faça o mesmo para a área do jogo, se necessário. O recorte é fixo; não há rastreamento de rosto.
-6. Escolha 3 momentos independentes ou sequência em 3 partes. Na sequência informe o segundo inicial e duração aproximada por parte.
-7. Gere o lote. A primeira transcrição pode demorar e baixa o modelo de voz. Cada lote solicita três cortes; se faltar material o app informa. Uma falha durante renderização pode deixar lote parcial, com erro registrado.
-8. Aprove ou rejeite. Rejeitados somem da avaliação, ficam no histórico e podem ser restaurados. Gerar 3 novos cortes evita intervalos já usados no modo independente.
-9. Em cada corte, abra Legenda de postagem + #, escolha TikTok, Instagram ou YouTube, informe um tema opcional e gere. Edite e copie o texto.
+## O que mudou
+- Quantidade de 1 a 10, independente da modalidade: momentos independentes ou sequência.
+- Gerar continuação em cada corte: retoma exatamente no fim do vídeo e mantém formato, marca e numeração. Se uma série já foi continuada, use a última parte.
+- Análise por blocos de até 180 segundos, interrompida quando já há candidatos suficientes. O primeiro lote não precisa esperar a transcrição de toda a live.
+- Modo rápido (Whisper base, beam 1) ou maior precisão (small, beam 5). CPU int8 e até quatro threads. O primeiro uso de cada modelo pode precisar baixá-lo.
+- Transcrições em cache, inclusive reaproveitamento da transcrição completa da versão anterior. Continuações analisam apenas a janela solicitada.
+- Painel flutuante com progresso real da etapa, contagem de cortes, tempo decorrido e estimativa daquela etapa quando mensurável. Download por faixa, transcrição por bloco e edição por corte têm percentuais próprios; não há estimativa falsa para a live inteira.
+- Datas UTC dos registros convertidas para o fuso local do navegador.
+- Marca personalizada nos quatro cantos ou centro, tamanho, opacidade e margem, com prévia vertical a partir do quadro carregado. O recorte do rosto continua manual e fixo.
+- Textos de postagem específicos por corte/rede, três variações locais, título/gancho, postagem e hashtags editáveis/copiáveis. Baseados na transcrição; não são IA generativa nem pesquisa de tendências. Revise antes de publicar.
+- Streamers, busca de gravações e configurações avançadas separados. Perfil aplicado ao selecionar. Duração máxima em horas.
+- Correção de codificação UTF-8 no atualizador do Windows.
 
-## Formatos
-- Fundo desfocado: preserva a imagem original centralizada.
-- Webcam 50 / jogo 50.
-- Webcam 30 / jogo 70.
-- Webcam no canto sobre o jogo.
-- Conteúdo em tela cheia.
-Todos exportam MP4 vertical 720x1280, 30fps e áudio AAC. Os formatos com preenchimento podem cortar as laterais: revise a área selecionada antes do lote.
+## Como receber a atualização
+Com 0.5.0 instalada, o canal é `Ferreira-hub01/cortes`. Use Verificar atualizações ou aguarde a verificação entre trabalhos. A nova interface aparece após o reinício; pressione Ctrl+F5.
 
-O @ do streamer não é mais inserido automaticamente nos novos vídeos. Seu @ fica na marca-d'água e o crédito original fica no texto da postagem. Cortes antigos não são reeditados por esta atualização.
+### Se o atualizador 0.5.0 mostra erro charmap
+O código antigo falha ao ler o próprio app antes de baixar a correção, então pode precisar de uma inicialização com UTF-8 uma única vez. Termine o trabalho atual, feche a janela preta do programa e, na barra de endereço da pasta `cortes_studio` do Explorador, execute:
 
-## Atualizações automáticas
-O arquivo updates.json aponta para Ferreira-hub01/cortes no GitHub. O canal de versões deste repositório distribui os arquivos listados em manifest.json. Falhas temporárias de conexão não impedem o uso local.
-Após publicação, o programa consulta o canal a cada 30 minutos entre trabalhos. Baixa somente os três arquivos de código permitidos, confere SHA-256 e sintaxe Python, cria backup e reinicia. Também pode verificar manualmente e reabrir INICIAR para aplicar. Seus vídeos/configurações não são incluídos no repositório.
-Isto não dá acesso remoto ao seu computador: as mudanças precisam ser publicadas no canal para o app recebê-las. Não mantenha outro app aberto na mesma porta 8765 durante a instalação. Não edite manualmente os arquivos de código se quiser receber as versões publicadas: serão substituídos.
+```bat
+cmd /k "set PYTHONUTF8=1&& INICIAR.bat"
+```
 
-## Limitações
-Não baixa qualquer plataforma garantidamente. Usa extratores específicos do yt-dlp e aceita apenas links HTTPS públicos de vídeos individuais. DRM, vídeos privados, restrições de acesso, transmissões ativas e bloqueios do serviço não são contornados. Monitor de novas fontes somente YouTube; Kick e Twitch via links de gravações compatíveis.
-A seleção dos melhores momentos é baseada em transcrição e regras simples, não em análise visual de jogadas. Os textos de postagem são sugestões por modelos locais, não IA generativa ou pesquisa de hashtags em alta. Não há publicação automática conectada. Autorização de uso e qualidade editorial devem ser revisadas antes de postar. Marca-d'água identifica a origem, não impede cópia.
+Isso abre o mesmo programa com UTF-8, permitindo receber a versão corrigida. Não apaga dados nem precisa baixar outro pacote. Espere a atualização/reinício e use Ctrl+F5. Depois volte a usar INICIAR normalmente.
 
-## Desenvolvimento e testes
-Python 3.11+, FFmpeg com libass. Dependências: requirements.txt.
-Execute: python -m unittest test_pipeline test_features test_updater -v
+## Fluxo
+1. Selecione/cadastre o streamer (aplica às novas fontes), adicione o link de uma gravação ou um vídeo na pasta entrada.
+2. Selecione o vídeo desejado. Baixar/preparar prévia apenas prepara a fonte, sem gerar cortes.
+3. Escolha o formato, carregue um quadro e delimite webcam/jogo se necessário. Defina seu @ e posição. Salvar minha marca e formato preserva essas preferências.
+4. Escolha modalidade, 1–10 vídeos e velocidade. Sequências também pedem início e duração aproximada por parte.
+5. Gere, acompanhe o painel e revise. Cortes ficam disponíveis individualmente conforme terminam. Rejeitar move para o histórico, sem apagar o MP4.
+6. Em cada corte, escolha Gerar continuação ou Legenda de postagem + #.
+
+Se não houver conteúdo suficiente, o app gera a quantidade disponível e registra a diferença. Uma falha pode deixar lote parcial; os cortes já registrados são preservados. Em cortes antigos sem configuração salva, a continuação usa o formato atual do painel e avisa na interface.
+
+## Limites e desempenho
+Os cortes são renderizados um por vez, evitando abrir dez processos pesados simultaneamente. O modo rápido reduz trabalho de transcrição, mas não garante tempo fixo: depende do computador, duração, quantidade de fala e download. Fontes remotas ainda precisam ser baixadas; a otimização por blocos é na análise/transcrição. O algoritmo de seleção usa regras sobre a fala, não análise visual de jogadas. Como para ao encontrar candidatos suficientes, não compara com todos os momentos do restante da live.
+
+MP4 720x1280, 30fps e AAC. Cinco formatos: desfocado, webcam/jogo 50/50 ou 30/70, webcam no canto e conteúdo em tela cheia. Fonte e créditos ficam na postagem; a marca personalizada identifica o corte, não impede cópias.
+
+Links públicos HTTPS com extrator específico do yt-dlp. Não há garantia de funcionamento em qualquer plataforma. Transmissões ativas, DRM, perfis/playlists e restrições de acesso não são contornados. Monitor de novidades apenas YouTube; Kick/Twitch via links individuais compatíveis.
+
+## Dados e atualização
+`config.json`, `dados`, `entrada`, `saida` e backups permanecem no computador e não são publicados. Atualização permite apenas app.py, updater.py e templates/index.html, verifica SHA-256/sintaxe, faz backup e instala entre trabalhos. O manifesto referencia os arquivos de um commit fixo. Não concede acesso remoto ao computador.
+
+## Verificação
+`python -m unittest discover -v`
+
+Testes cobrem renderização real dos cinco formatos, posições da marca, API de revisão, limites, sequência e continuação, preservação de configuração, cache e parada por blocos (modelo simulado), progresso, migração e integridade do atualizador. Teste de interface em Chromium cobre seleção, prévia, legendas, quantidade, continuação, fuso de Brasília, preservação de edição ao chegar novo corte e largura mobile.
+
+Não foi medido tempo de transcrição no computador do usuário. O código continua exigindo revisão humana de contexto, legenda e enquadramento.

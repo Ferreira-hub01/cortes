@@ -13,10 +13,10 @@ def fetch(url,limit):
 def _check(root):
  cfg=root/'updates.json'
  if not cfg.exists():return {'message':'Canal de versões não conectado. Nenhuma atualização foi instalada.'}
- url=json.loads(cfg.read_text())['manifest_url']
+ url=json.loads(cfg.read_text(encoding='utf-8'))['manifest_url']
  if url!='https://raw.githubusercontent.com/Ferreira-hub01/cortes/main/manifest.json':raise ValueError('Origem de atualizações não confiável')
  manifest=json.loads(fetch(url,100000))
- current=re.search(r"VERSION='([0-9.]+)'",(root/'app.py').read_text()).group(1)
+ current=re.search(r"VERSION='([0-9.]+)'",(root/'app.py').read_text(encoding='utf-8')).group(1)
  def version(v):
   if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',v):raise ValueError('Versão inválida')
   return tuple(map(int,v.split('.')))
@@ -33,12 +33,12 @@ def _check(root):
  stage=root/'atualizacao_pendente';shutil.rmtree(stage,ignore_errors=True);stage.mkdir()
  for name,b in payload.items():
   p=stage/name;p.parent.mkdir(exist_ok=True,parents=True);p.write_bytes(b)
- (stage/'manifest.json').write_text(json.dumps(manifest))
+ (stage/'manifest.json').write_text(json.dumps(manifest),encoding='utf-8')
  return {'ready':True,'message':'Atualização baixada e conferida. Será instalada entre trabalhos na próxima verificação automática, ou ao reabrir INICIAR, com backup.'}
 def _apply(root):
  stage=root/'atualizacao_pendente'
  if not (stage/'manifest.json').exists():return
- m=json.loads((stage/'manifest.json').read_text())
+ m=json.loads((stage/'manifest.json').read_text(encoding='utf-8'))
  if set(m['files'])!=FILES:raise ValueError('Pacote inválido')
  for name,e in m['files'].items():
   if hashlib.sha256((stage/name).read_bytes()).hexdigest()!=e['sha256']:raise ValueError('Arquivo alterado')
