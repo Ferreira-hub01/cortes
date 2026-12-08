@@ -86,3 +86,7 @@ Todos os formatos preservam as laterais da área escolhida, com ajuste proporcio
 
 ### Versão 0.9.1 — arquivos de chat bloqueados no Windows
 A limpeza de temporários não invalida mais uma análise concluída nem oculta um erro anterior de download. O processo é aguardado antes da leitura/limpeza, bloqueios transitórios de leitura são repetidos e limpezas pendentes são retomadas pelo trabalhador. Resultados de erro antigos com WinError 32/33 não ficam presos ao cache de uma hora. Regressões reproduzidas com PermissionError simulado; não substitui validação no computador Windows afetado.
+
+
+### Versão 0.9.2 — prévia da webcam e seleção da fonte
+Arquivos origem.f*.webm/mp4 podem ser faixas separadas. A prévia agora verifica as streams, ignora arquivos somente de áudio e prioriza origem.mp4/mkv/webm final. A produção exige vídeo e áudio no mesmo arquivo; caso só existam faixas separadas, retoma a preparação. Extração de imagem mapeia explicitamente vídeo, informa tempo fora da duração e registra detalhes do FFmpeg na atividade. Testes com arquivos reais de áudio, vídeo e multiplexados.

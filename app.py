@@ -11,7 +11,7 @@ for name in ('entrada','saida'): (ROOT/name).mkdir(exist_ok=True)
 TOKEN=secrets.token_urlsafe(32)
 STOP=threading.Event(); WAKE=threading.Event(); MODEL=None; MODEL_NAME=None
 PROGRESS={}; PROGRESS_LOCK=threading.RLock(); CONFIG_LOCK=threading.RLock(); UPDATE_REQUEST=threading.Event()
-VERSION='0.9.1'
+VERSION='0.9.2'
 CFG=ROOT/'config.json'
 DEFAULT={'channel_id':'UCnYjd7cPNluC7Hi9AZrBNMw','monitor':False,'paused':False,'poll_minutes':30,'max_sources_per_day':1,'clips_per_video':3,'model':'small','max_source_minutes':30,'source_credit':'LOUD Coringa · @LOUDCoringa','permission':'Autorização informada pelo usuário; condições não verificadas pelo aplicativo.'}
 if not CFG.exists(): CFG.write_text(json.dumps(DEFAULT,ensure_ascii=False,indent=2),encoding='utf-8')
@@ -246,16 +246,42 @@ def hook_lines(text):
  import textwrap
  return textwrap.wrap(text,width=26,break_long_words=True,break_on_hyphens=False)[:4]
 
+def cached_source(folder,require_audio=False):
+ # A yt-dlp directory can contain audio-only .f251.webm before the merged file.
+ paths=sorted((p for p in folder.glob('origem.*') if p.suffix.lower() in ('.mp4','.mkv','.webm') and p.is_file()),key=lambda p:(p.stem!='origem',{'.mp4':0,'.mkv':1,'.webm':2}.get(p.suffix.lower(),3),p.name))
+ for p in paths:
+  try:
+   info=probe(p);streams=info.get('streams',[])
+   video=any(x.get('codec_type')=='video' and not x.get('disposition',{}).get('attached_pic') for x in streams)
+   audio=any(x.get('codec_type')=='audio' for x in streams)
+   if video and (audio or not require_audio) and float(info.get('format',{}).get('duration',0))>0:return p
+  except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):continue
+ return None
+
 def source_for(j):
  with db() as c:row=c.execute('SELECT source FROM jobs WHERE id=?',(j,)).fetchone()
  if not row:raise ValueError('Gravação não encontrada')
  if row['source'].startswith('https://'):
-  paths=[p for p in (DATA/str(j)).glob('origem.*') if p.suffix in ('.mp4','.mkv','.webm')]
-  if not paths:raise ValueError('Prévia disponível após baixar a fonte. Para ajustar antes, coloque o arquivo em entrada.')
-  return paths[0]
+  path=cached_source(DATA/str(j))
+  if path is None:raise ValueError('Ainda não há vídeo válido para mostrar. Clique em Baixar / preparar prévia e aguarde a conclusão; arquivos somente de áudio não servem para enquadrar a webcam.')
+  return path
  p=Path(row['source']).resolve()
  if p.parent!=(ROOT/'entrada').resolve():raise ValueError('Caminho inválido')
  return p
+
+def preview_frame(src,t):
+ if not math.isfinite(t) or not 0<=t<=86400:raise ValueError('Segundo da gravação inválido.')
+ info=probe(src)
+ if not any(x.get('codec_type')=='video' and not x.get('disposition',{}).get('attached_pic') for x in info.get('streams',[])):raise ValueError('Este arquivo só contém áudio. Prepare novamente a gravação para carregar a imagem.')
+ duration=float(info.get('format',{}).get('duration',0))
+ if duration and t>=duration:raise ValueError(f'Escolha um segundo antes de {duration:.1f} s, que é o fim desta gravação.')
+ try:
+  result=subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-ss',str(t),'-i',str(src),'-map','0:v:0','-frames:v','1','-an','-vf','scale=960:-2','-f','image2pipe','-vcodec','mjpeg','-'],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=40)
+ except subprocess.TimeoutExpired:raise RuntimeError('A imagem demorou para carregar. Tente um segundo anterior ou prepare novamente a fonte.')
+ if result.returncode or not result.stdout:
+  log('Editor','Falha na prévia: '+result.stderr.decode('utf-8',errors='replace')[-1000:])
+  raise RuntimeError('Não foi possível extrair uma imagem desse arquivo. Clique em Baixar / preparar prévia; se persistir, confira Fila e atividade.')
+ return result.stdout
 
 def make_post(cid,network,topic='',variant=0):
  if network not in ('TikTok','Instagram','YouTube'):raise ValueError('Rede inválida')
@@ -573,8 +599,8 @@ def process(job):
  request_path=folder/'request.json';request=json.loads(request_path.read_text(encoding='utf-8')) if request_path.exists() else {'mode':'highlights','count':3}
  count=int(request['count']);speed=request.get('speed','fast');options=validate_render(request.get('render',{}))
  progress(j,'preparando',None,detail='Abrindo gravação',total=count,completed=0)
- source=job['source'];cached=[p for p in folder.glob('origem.*') if p.suffix in ('.mp4','.webm','.mkv')]
- if source.startswith('https://') and cached:source=str(cached[0])
+ source=job['source'];cached=cached_source(folder,require_audio=True) if source.startswith('https://') else None
+ if cached is not None:source=str(cached)
  if source.startswith('https://'):
   status(j,'baixando');log('Pesquisador','Obtendo: '+job['title'])
   from yt_dlp import YoutubeDL
@@ -589,9 +615,9 @@ def process(job):
    ydl.download([source])
    if meta.get('title'):
     with db() as c:c.execute('UPDATE jobs SET title=? WHERE id=?',(meta['title'][:200],j))
-  files=[p for p in folder.glob('origem.*') if p.suffix in ('.mp4','.mkv','.webm')]
-  if not files:raise RuntimeError('Download não produziu vídeo.')
-  source=str(files[0])
+  ready=cached_source(folder,require_audio=True)
+  if ready is None:raise RuntimeError('Download ainda não produziu um arquivo com vídeo e áudio. Tente Baixar / preparar prévia novamente.')
+  source=str(ready)
  else:
   p=Path(source).resolve()
   if p.parent not in ((ROOT/'entrada').resolve(),folder.resolve()):raise RuntimeError('Arquivo fora da pasta entrada.')
@@ -729,8 +755,7 @@ class Handler(BaseHTTPRequestHandler):
   elif path.startswith('/frame/'):
    try:
     j=int(path.split('/')[-1]);t=float(urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get('t',['0'])[0]);src=source_for(j)
-    if not 0<=t<=86400:raise ValueError('Tempo inválido')
-    body=subprocess.check_output(['ffmpeg','-v','error','-ss',str(t),'-i',str(src),'-frames:v','1','-vf','scale=960:-2','-f','image2pipe','-vcodec','mjpeg','-'],timeout=40)
+    body=preview_frame(src,t)
     self.send_response(200);self.send_header('Content-Type','image/jpeg');self.end_headers();self.wfile.write(body)
    except Exception as e:self.send({'error':str(e)},400)
   elif path.startswith('/video/'):
