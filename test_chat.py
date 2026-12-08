@@ -55,7 +55,7 @@ class ChatIntegration(unittest.TestCase):
    app.queue_request({'action':'continue','clip_id':clip['id'],'count':1});app.process(j);self.assertEqual(fetch.call_count,1);self.assertEqual(calls[-1][0],clip['end'])
  def test_youtube_downloader_flags_and_temp_filename(self):
   self.source();f=app.DATA/'test';f.mkdir();(f/'chat.live_chat.json').write_text('{}')
-  proc=types.SimpleNamespace(returncode=0,poll=lambda:0)
+  proc=types.SimpleNamespace(returncode=0,poll=lambda:0,wait=lambda:0)
   with patch.object(app.subprocess,'Popen',return_value=proc) as pop:
    p=app.download_chat_replay('https://www.youtube.com/watch?v=test',f,1)
    args=pop.call_args.args[0];self.assertIn('--skip-download',args);self.assertIn('live_chat',args);self.assertEqual(p.name,'chat.live_chat.json')

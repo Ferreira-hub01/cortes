@@ -11,7 +11,7 @@ for name in ('entrada','saida'): (ROOT/name).mkdir(exist_ok=True)
 TOKEN=secrets.token_urlsafe(32)
 STOP=threading.Event(); WAKE=threading.Event(); MODEL=None; MODEL_NAME=None
 PROGRESS={}; PROGRESS_LOCK=threading.RLock(); CONFIG_LOCK=threading.RLock(); UPDATE_REQUEST=threading.Event()
-VERSION='0.9.0'
+VERSION='0.9.1'
 CFG=ROOT/'config.json'
 DEFAULT={'channel_id':'UCnYjd7cPNluC7Hi9AZrBNMw','monitor':False,'paused':False,'poll_minutes':30,'max_sources_per_day':1,'clips_per_video':3,'model':'small','max_source_minutes':30,'source_credit':'LOUD Coringa · @LOUDCoringa','permission':'Autorização informada pelo usuário; condições não verificadas pelo aplicativo.'}
 if not CFG.exists(): CFG.write_text(json.dumps(DEFAULT,ensure_ascii=False,indent=2),encoding='utf-8')
@@ -479,21 +479,47 @@ def download_chat_replay(url,directory,j):
     for p in directory.iterdir():
      try:
       if p.is_file():size+=p.stat().st_size
-     except FileNotFoundError:pass
+     except (FileNotFoundError,PermissionError):pass
     if size>CHAT_MAX_BYTES:raise ValueError('Histórico de chat excedeu o limite de tamanho.')
     if STOP.wait(.3):raise RuntimeError('Programa encerrado durante a busca do chat.')
    if proc.returncode:raise RuntimeError('Não foi possível obter o replay público do chat. A plataforma pode restringir este histórico.')
   finally:
-   if proc.poll() is None:proc.kill();proc.wait()
+   if proc.poll() is None:proc.kill()
+   proc.wait()
  paths=list(directory.glob('*.live_chat.json'))
  return paths[0] if paths else None
+
+def retry_chat_read(path,duration):
+ for attempt in range(4):
+  try:return parse_chat_replay(path,duration)
+  except PermissionError:
+   if attempt==3:raise RuntimeError('O Windows manteve o arquivo de chat bloqueado. Tente Analisar / atualizar chat novamente.')
+   time.sleep(.25*(attempt+1))
+
+def cleanup_chat_directory(directory):
+ # Cleanup must never replace a successful result or hide the download error.
+ for attempt in range(4):
+  try:shutil.rmtree(directory);return True
+  except FileNotFoundError:return True
+  except OSError:
+   if attempt<3:time.sleep(.25*(attempt+1))
+ try:(directory/'limpeza-pendente').touch()
+ except OSError:pass
+ return False
+
+def cleanup_pending_chats():
+ for marker in DATA.glob('*/chat-*/limpeza-pendente'):
+  directory=marker.parent
+  if directory.is_symlink() or directory.parent.is_symlink():continue
+  cleanup_chat_directory(directory)
+
 
 def chat_summary(job,folder,duration,force=False):
  cache=folder/'chat-resumo.json'
  if cache.exists() and not force:
   try:
    cached=json.loads(cache.read_text(encoding='utf-8'))
-   if cached.get('schema')==CHAT_SCHEMA and cached.get('source')==job['source'] and cached.get('duration')==duration and (cached.get('status') in ('pronto','sem_picos') or time.time()-cached.get('checked_at',0)<3600):
+   if not any(x in cached.get('message','') for x in ('WinError 32','WinError 33','arquivo de chat bloqueado')) and cached.get('schema')==CHAT_SCHEMA and cached.get('source')==job['source'] and cached.get('duration')==duration and (cached.get('status') in ('pronto','sem_picos') or time.time()-cached.get('checked_at',0)<3600):
     save_chat_summary(job['id'],cached);return cached
   except (ValueError,OSError):pass
  hostname=urllib.parse.urlparse(job['source']).hostname
@@ -501,14 +527,17 @@ def chat_summary(job,folder,duration,force=False):
   report={'status':'indisponivel','message':'Replay automático do chat disponível nesta versão apenas para links de gravações do YouTube. Será usada a fala.','peaks':[]}
  else:
   progress(job['id'],'chat',None,detail='Buscando replay público do chat (limite de 2 min).')
+  directory=None
   try:
-   with tempfile.TemporaryDirectory(prefix='chat-',dir=folder) as d:
-    path=download_chat_replay(job['source'],Path(d),job['id'])
-    if path:
-     progress(job['id'],'chat',None,detail='Comparando atividade local e filtrando repetições.')
-     report=parse_chat_replay(path,duration)
-    else:report={'status':'indisponivel','message':'Esta gravação não disponibilizou replay do chat. Será usada a fala.','peaks':[]}
+   directory=Path(tempfile.mkdtemp(prefix='chat-',dir=folder))
+   path=download_chat_replay(job['source'],directory,job['id'])
+   if path:
+    progress(job['id'],'chat',None,detail='Comparando atividade local e filtrando repetições.')
+    report=retry_chat_read(path,duration)
+   else:report={'status':'indisponivel','message':'Esta gravação não disponibilizou replay do chat. Será usada a fala.','peaks':[]}
   except Exception as e:report={'status':'indisponivel','message':'Chat indisponível; será usada somente a fala. Motivo: '+str(e)[:300],'peaks':[]}
+  finally:
+   if directory is not None and not cleanup_chat_directory(directory):log('Pesquisador','Windows manteve um temporário do chat bloqueado; limpeza adiada. O resultado da análise foi preservado.')
  report.update(schema=CHAT_SCHEMA,source=job['source'],duration=duration,checked_at=time.time())
  atomic_json(cache,report)
  save_chat_summary(job['id'],report)
@@ -632,6 +661,7 @@ def worker():
  while not STOP.is_set():
   try:
    cfg=config()
+   cleanup_pending_chats()
    if UPDATE_REQUEST.is_set() or time.time()-last_update>1800:
     UPDATE_REQUEST.clear()
     last_update=time.time()

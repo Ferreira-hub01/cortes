@@ -82,3 +82,7 @@ Todos os formatos preservam as laterais da área escolhida, com ajuste proporcio
 - Player com suporte a HTTP Range e HEAD para avançar e voltar.
 - Chat + fala ajusta os limites a segmentos de fala próximos do pico, sem invadir cortes usados. Aviso visível quando não há replay. Replay automático continua restrito ao YouTube, sujeito à disponibilidade, limite de tempo e acesso da plataforma.
 - Excluir live retira da lista ativa, mantém o histórico e os cortes e permite restaurar. Exclusão opcional remove somente originais baixados em dados/<id>/origem.*, nunca arquivos de entrada nem MP4s dos cortes. Gravações em fila ou processamento não podem ser excluídas.
+
+
+### Versão 0.9.1 — arquivos de chat bloqueados no Windows
+A limpeza de temporários não invalida mais uma análise concluída nem oculta um erro anterior de download. O processo é aguardado antes da leitura/limpeza, bloqueios transitórios de leitura são repetidos e limpezas pendentes são retomadas pelo trabalhador. Resultados de erro antigos com WinError 32/33 não ficam presos ao cache de uma hora. Regressões reproduzidas com PermissionError simulado; não substitui validação no computador Windows afetado.
