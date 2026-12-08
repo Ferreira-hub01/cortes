@@ -50,9 +50,9 @@ class ChatIntegration(unittest.TestCase):
   def render(src,segs,cut,folder,credit,options,cb):
    folder.mkdir(parents=True);p=folder/'corte.mp4';p.write_bytes(b'video');cb(100);return p
   with patch.object(app,'probe',return_value={'format':{'duration':'7200'},'streams':[{'codec_type':'audio'}]}),patch.object(app,'chat_summary',return_value=report) as fetch,patch.object(app,'transcribe_window',window),patch.object(app,'render',render):
-   app.process(j);self.assertEqual(calls,[(5982,6027)])
+   app.process(j);self.assertEqual(calls,[(5972,6037)])
    with app.db() as c:clip=c.execute('SELECT * FROM clips').fetchone();self.assertEqual(json.loads(clip['chat_evidence'])['messages'],40)
-   app.queue_request({'action':'continue','clip_id':clip['id'],'count':1});app.process(j);self.assertEqual(fetch.call_count,1);self.assertEqual(calls[-1][0],6027)
+   app.queue_request({'action':'continue','clip_id':clip['id'],'count':1});app.process(j);self.assertEqual(fetch.call_count,1);self.assertEqual(calls[-1][0],clip['end'])
  def test_youtube_downloader_flags_and_temp_filename(self):
   self.source();f=app.DATA/'test';f.mkdir();(f/'chat.live_chat.json').write_text('{}')
   proc=types.SimpleNamespace(returncode=0,poll=lambda:0)

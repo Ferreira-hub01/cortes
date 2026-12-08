@@ -73,3 +73,12 @@ Não foi medido tempo de transcrição no computador do usuário. O código cont
 
 ### Versão 0.8.0 — enquadramento completo
 Todos os formatos preservam as laterais da área escolhida, com ajuste proporcional e preenchimento do espaço restante. “Imagem completa + frase” reserva uma faixa de 180 pixels no topo; a frase personalizada tem até 80 caracteres. Sem texto personalizado, usa um trecho da fala do próprio corte, sem prometer análise semântica ou viralização. A prévia mostra texto ilustrativo até existir a transcrição. Nos formatos de webcam separada, selecione a webcam na imagem antes de gerar. A webcam já gravada sobre o jogo não pode ser removida recuperando o conteúdo oculto: selecione uma área que a exclua se desejar, ciente de que essa área será recortada. Cortes antigos continuam preservados; gere novos para aplicar o ajuste.
+
+
+### Versão 0.9.0 — revisão de geração e histórico
+- Enquadramento da webcam e do jogo salvo por gravação; ajuda abre a imagem ao precisar selecionar a webcam.
+- Linha do tempo com intervalos utilizados, início de busca manual e percentual da duração já convertido em cortes. O cálculo une sobreposições e inclui rejeitados e URLs equivalentes do YouTube. Duração desconhecida pede preparar a fonte.
+- Independentes e sequências evitam reutilizar intervalos; repetir exige marcar explicitamente a opção do lote. Busca independente respeita o ponto escolhido.
+- Player com suporte a HTTP Range e HEAD para avançar e voltar.
+- Chat + fala ajusta os limites a segmentos de fala próximos do pico, sem invadir cortes usados. Aviso visível quando não há replay. Replay automático continua restrito ao YouTube, sujeito à disponibilidade, limite de tempo e acesso da plataforma.
+- Excluir live retira da lista ativa, mantém o histórico e os cortes e permite restaurar. Exclusão opcional remove somente originais baixados em dados/<id>/origem.*, nunca arquivos de entrada nem MP4s dos cortes. Gravações em fila ou processamento não podem ser excluídas.
