@@ -43,6 +43,11 @@ def _apply(root):
  for name,e in m['files'].items():
   if hashlib.sha256((stage/name).read_bytes()).hexdigest()!=e['sha256']:raise ValueError('Arquivo alterado')
  backup=root/'backups'/str(time.time_ns());backup.mkdir(parents=True)
+ import sqlite3
+ if (root/'config.json').exists():shutil.copy2(root/'config.json',backup/'config.json')
+ if (root/'dados'/'fila.sqlite').exists():
+  import contextlib
+  with contextlib.closing(sqlite3.connect(root/'dados'/'fila.sqlite',timeout=15)) as src,contextlib.closing(sqlite3.connect(backup/'fila.sqlite')) as dst:src.backup(dst)
  for name in FILES:
   p=backup/name;p.parent.mkdir(exist_ok=True,parents=True);shutil.copy2(root/name,p)
  try:

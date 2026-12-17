@@ -11,10 +11,187 @@ for name in ('entrada','saida'): (ROOT/name).mkdir(exist_ok=True)
 TOKEN=secrets.token_urlsafe(32)
 STOP=threading.Event(); WAKE=threading.Event(); MODEL=None; MODEL_NAME=None
 PROGRESS={}; PROGRESS_LOCK=threading.RLock(); CONFIG_LOCK=threading.RLock(); UPDATE_REQUEST=threading.Event()
-VERSION='0.9.2'
+VERSION='0.10.0'
 CFG=ROOT/'config.json'
 DEFAULT={'channel_id':'UCnYjd7cPNluC7Hi9AZrBNMw','monitor':False,'paused':False,'poll_minutes':30,'max_sources_per_day':1,'clips_per_video':3,'model':'small','max_source_minutes':30,'source_credit':'LOUD Coringa · @LOUDCoringa','permission':'Autorização informada pelo usuário; condições não verificadas pelo aplicativo.'}
 if not CFG.exists(): CFG.write_text(json.dumps(DEFAULT,ensure_ascii=False,indent=2),encoding='utf-8')
+import zipfile, functools, base64
+CONTROL={}
+THUMB_LOCK=threading.Lock()
+class Interrupted(Exception):pass
+def checkpoint(j):
+ if j in CONTROL:raise Interrupted(CONTROL[j])
+
+def control(j,cmd):
+ with db() as c:
+  c.execute('BEGIN IMMEDIATE')
+  row=c.execute('SELECT status,archived FROM jobs WHERE id=?',(j,)).fetchone()
+  if not row or row['archived']:raise ValueError('Gravação indisponível')
+  st=row['status']
+  if cmd in ('pause','cancel') and st=='fila':
+   if cmd=='cancel':(DATA/str(j)/'request.json').unlink(missing_ok=True)
+   c.execute('UPDATE jobs SET status=? WHERE id=?',('pausado' if cmd=='pause' else 'aguardando',j))
+   with PROGRESS_LOCK:PROGRESS.pop(j,None)
+   return {'message':'Pedido pausado.' if cmd=='pause' else 'Pedido cancelado.'}
+  if cmd=='resume' and st in ('pausado','interrompido') and (DATA/str(j)/'request.json').exists():
+   CONTROL.pop(j,None);c.execute("UPDATE jobs SET status='fila',error='' WHERE id=?",(j,))
+  elif cmd in ('pause','cancel') and st in ('fila','baixando','transcrevendo','editando','preparando','pausado'):
+   if st=='pausado' and cmd=='cancel':
+    (DATA/str(j)/'request.json').unlink(missing_ok=True);c.execute("UPDATE jobs SET status='aguardando' WHERE id=?",(j,))
+   else:CONTROL[j]=cmd
+  else:raise ValueError('Este trabalho já mudou de estado.')
+ WAKE.set()
+ return {'message':'Comando recebido. A etapa pode levar alguns segundos para parar.'}
+
+def work(job):
+ j=job['id']
+ try:
+  checkpoint(j);process(job)
+ except Interrupted as e:
+  paused=str(e)=='pause'
+  if not paused:(DATA/str(j)/'request.json').unlink(missing_ok=True)
+  status(j,'pausado' if paused else 'aguardando')
+  with PROGRESS_LOCK:PROGRESS.pop(j,None)
+  log('Editor','Trabalho pausado' if paused else 'Trabalho cancelado')
+ finally:CONTROL.pop(j,None)
+
+FACE_SHA='8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4'
+def install_detector():
+ import updater
+ data=updater.fetch('https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx',1000000)
+ if hashlib.sha256(data).hexdigest()!=FACE_SHA:raise ValueError('Modelo de rosto diferente do validado. Instalação interrompida.')
+ tmp=DATA/'yunet.tmp';tmp.write_bytes(data);tmp.replace(DATA/'yunet.onnx')
+
+def framing_suggestion(j,t,duo):
+ try:import cv2,numpy as np
+ except ImportError:raise ValueError('Ative a detecção local em Configurações ou marque a área manualmente.')
+ image=cv2.imdecode(np.frombuffer(preview_frame(source_for(j),t),np.uint8),1)
+ h,w=image.shape[:2]
+ model=DATA/'yunet.onnx'
+ if not model.exists() or hashlib.sha256(model.read_bytes()).hexdigest()!=FACE_SHA:raise ValueError('Ative a detecção local nas configurações ou selecione manualmente.')
+ detector=cv2.FaceDetectorYN.create(str(model),'',(w,h),.78)
+ raw=detector.detect(image)[1]
+ faces=[] if raw is None else [row[:4] for row in raw]
+ if len(faces)<(2 if duo else 1):raise ValueError('Não encontrei rostos suficientes. Experimente outro segundo ou arraste sobre a imagem.')
+ faces=sorted(faces,key=lambda f:f[2]*f[3],reverse=True)
+ def box(face):
+  x,y,a,b=map(float,face);u=min(w,2.2*a);v=min(h,1.85*b)
+  return [max(0,min(w-u,x+a/2-u/2))/w,max(0,min(h-v,y+b*.55-v/2))/h,u/w,v/h]
+ cam=box(faces[0]);x,y,a,b=cam
+ choices=[[0,0,x,1],[x+a,0,1-x-a,1],[0,0,1,y],[0,y+b,1,1-y-b]]
+ game=box(faces[1]) if duo else max(choices,key=lambda r:r[2]*r[3])
+ if min(game[2:])<.15:game=[0,0,1,1]
+ return {'cam':cam,'game':game}
+
+@functools.lru_cache(maxsize=1)
+def encoder():
+ for name in ('h264_nvenc','h264_qsv','h264_amf'):
+  try:
+   run(['ffmpeg','-v','error','-f','lavfi','-i','color=s=320x240','-frames:v','1','-c:v',name,'-f','null','-'],8)
+   return name
+  except Exception:pass
+ return 'libx264'
+
+def dimensions(o):
+ n=int(o['resolution'])
+ return {'vertical':(n,n*16//9),'square':(n,n),'wide':(n*16//9,n)}[o['aspect']]
+
+def extras(o):
+ out={}
+ for k,default,allowed in [('aspect','vertical',('vertical','square','wide')),('resolution','720',('540','720','1080')),('quality','normal',('normal','high','draft')),('style','white',('white','focus','pop','box','podcast','game')),('font','Arial',('Arial','Verdana','Impact','Trebuchet MS')),('band','top',('top','bottom')),('device','cpu',('cpu','auto'))]:
+  out[k]=str(o.get(k,default))
+  if out[k] not in allowed:raise ValueError('Opção de edição inválida')
+ for k,d,lo,hi in [('size',42,20,72),('border',3,0,8),('words',5,1,9),('level',76,10,90),('pipSize',35,15,60),('pipX',8,0,100),('pipY',15,0,100)]:
+  out[k]=int(o.get(k,d))
+  if not lo<=out[k]<=hi:raise ValueError('Valor fora do limite')
+ for k,d in [('color','#ffffff'),('accent','#b4ee7f')]:
+  out[k]=str(o.get(k,d))
+  if not re.fullmatch('#[a-fA-F0-9]{6}',out[k]):raise ValueError('Cor inválida')
+ return out
+
+def subtitle_events(lines,segments,start,end,path,o):
+ def color(v):return '&H'+v[5:7]+v[3:5]+v[1:3]+'&'
+ style=o['style'];n=o['words'];srt=[];cues=[]
+ for s in segments:
+  words=[w for w in s.get('words',[]) if w['end']>start and w['start']<end]
+  if not words and s.get('text') and s['end']>start and s['start']<end:
+   tokens=s['text'].split();dt=(s['end']-s['start'])/max(1,len(tokens))
+   words=[dict(word=t,start=s['start']+i*dt,end=s['start']+(i+1)*dt) for i,t in enumerate(tokens)]
+  for i in range(0,len(words),n):
+   group=words[i:i+n];a=max(0,group[0]['start']-start);b=min(end-start,group[-1]['end']-start)
+   if b<=a:continue
+   tokens=[clean(w['word'].strip()) for w in group];txt=' '.join(tokens)
+   cues.append(dict(start=a,end=b,text=txt))
+   def stamp(t):
+    ms=round(t*1000);return f'{ms//3600000:02}:{ms//60000%60:02}:{ms//1000%60:02},{ms%1000:03}'
+   srt.append(f'{len(cues)}\n{stamp(a)} --> {stamp(b)}\n{txt}\n')
+   y=round(12.8*o['level'])
+   if o['presentation']=='hook':y=max(245,y) if o['band']=='top' else min(1035,y)
+   base=r'\an5\pos(360,%d)\fn%s\fs%d\bord%d\1c%s'%(y,o['font'],o['size'],o['border'],color(o['color']))
+   if style=='game':base+=r'\i1\shad3\1c'+color(o['accent'])
+   if style=='podcast':base+=r'\b0\fsp1'
+   if style=='pop':base+=r'\fscx80\fscy80\t(0,130,\fscx100\fscy100)'
+   if style=='box':base+=r'\bord7\3a&H38&'
+   for k in range(len(group) if style=='focus' else 1):
+    left,right=a,b;body=txt
+    if style=='focus':
+     left=max(a,group[k]['start']-start);right=min(b,group[k+1]['start']-start) if k+1<len(group) else b
+     parts=tokens.copy();parts[k]=r'{\1c'+color(o['accent'])+'}'+parts[k]+r'{\1c'+color(o['color'])+'}';body=' '.join(parts)
+    if right>left:lines.append(f'Dialogue: 0,{ass_time(left)},{ass_time(right)},Default,,0,0,0,,{{{base}}}'+body)
+ (path.parent/'legendas.srt').write_text('\n'.join(srt),encoding='utf-8')
+ atomic_json(path.parent/'cues.json',cues)
+
+def clip_path(cid):
+ with db() as c:r=c.execute('SELECT * FROM clips WHERE id=?',(int(cid),)).fetchone()
+ if not r:raise ValueError('Corte não encontrado')
+ p=(ROOT/'saida'/r['file']).resolve()
+ if not p.is_relative_to((ROOT/'saida').resolve()):raise ValueError('Arquivo inválido')
+ return r,p
+
+def edit_info(cid):
+ r,p=clip_path(cid);f=p.parent/'cues.json'
+ if f.exists():cues=json.loads(f.read_text(encoding='utf-8'))
+ else:
+  cues=[];ass=p.parent/'legendas.ass'
+  if ass.exists():
+   for line in ass.read_text(encoding='utf-8').splitlines():
+    parts=line.split(',',9)
+    if line.startswith('Dialogue: 0,') and len(parts)==10 and parts[3]=='Default':
+     def sec(v):
+      h,m,t=v.split(':');return int(h)*3600+int(m)*60+float(t)
+     cues.append(dict(start=sec(parts[1]),end=sec(parts[2]),text=re.sub(r'\{[^}]*\}','',parts[9])))
+ return {'cues':cues,'hook':hook_text([{'words':[dict(start=x['start'],end=x['end'],word=x['text']) for x in cues]}],0,r['end']-r['start'])}
+
+def edit_request(body):
+ r,p=clip_path(body['clip_id']);a=float(body['trimStart']);b=float(body['trimEnd'])
+ if not 0<=a<b<=r['end']-r['start']+.01 or b-a<.5:raise ValueError('Escolha pelo menos meio segundo dentro do corte.')
+ cues=[]
+ for cue in body['cues']:
+  left=float(cue['start']);right=float(cue['end'])
+  if not 0<=left<right<=r['end']-r['start']+.1:raise ValueError('Tempo de legenda inválido')
+  if left<b and right>a:cues.append(dict(start=r['start']+max(a,left),end=r['start']+min(b,right),text=' '.join(cue['text'].split())[:240]))
+ return dict(start=r['start']+a,end=r['start']+b,text=' '.join(x['text'] for x in cues) or r['title'],_segments=cues,parent=r['id'])
+
+def rate(cut):
+ t=cut['text'].lower();reasons=[];score=20
+ for yes,n,reason in [(cut.get('chat'),30,'pico de chat'),('?' in t and len(t.split('?')[1].split())>3,15,'pergunta com continuação'),(re.search(r'kkk|haha|risos|nossa|caramba|não acredito',t),12,'reação na fala'),('!' in t[:90] or '?' in t[:90],10,'abertura expressiva'),(t.endswith(('.','!','?')),8,'frase concluída'),(cut.get('energy'),12,'variação de volume'),(cut.get('scene'),12,'mudança visual')]:
+  if yes:score+=n;reasons.append(reason)
+ return {'points':min(score,100),'reasons':reasons or ['trecho de fala']}
+
+def signals(src,a,b,segments):
+ if not Path(src).exists() or Path(src).stat().st_size<1000:return
+ try:
+  cmd=['ffmpeg','-v','error','-ss',str(a),'-t',str(b-a),'-i',str(src),'-filter_complex','[0:v]fps=2,scale=48:28,format=gray[v];[0:a]aresample=8000,asetnsamples=n=8000,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-[a]','-map','[a]','-f','null','-','-map','[v]','-f','rawvideo','pipe:2']
+  import numpy as np
+  p=subprocess.run(cmd,capture_output=True,timeout=45)
+  if p.returncode:return
+  frames=np.frombuffer(p.stderr,dtype=np.uint8).reshape(-1,1344).astype(float)
+  visual=np.mean(np.abs(np.diff(frames,axis=0)),axis=1)
+  levels=[max(-65,float(v)) for v in re.findall(rb'RMS_level=([-0-9.inf]+)',p.stdout)]
+  for s in segments:
+   i=max(0,int(s['start']-a));k=max(i+1,math.ceil(s['end']-a));s['scene']=bool(np.any(visual[2*i:2*k]>28));s['energy']=bool(levels and max(levels[i:k],default=-65)>np.median(levels)+6)
+ except (ImportError,ValueError,OSError,subprocess.SubprocessError):pass
+
 def config():
  c={**DEFAULT,**json.loads(CFG.read_text(encoding='utf-8'))}
  c.setdefault('profiles',[{'id':'default','name':'Coringa','channel_id':c['channel_id'],'credit':c['source_credit']}])
@@ -35,8 +212,9 @@ def init():
   if 'chat_summary' not in cols:c.execute("ALTER TABLE jobs ADD COLUMN chat_summary TEXT DEFAULT '{}'")
   for name,definition in [('duration','REAL DEFAULT 0'),('archived','INTEGER DEFAULT 0'),('framing',"TEXT DEFAULT '{}'")]:
    if name not in cols:c.execute(f'ALTER TABLE jobs ADD COLUMN {name} {definition}')
+  c.execute("CREATE TABLE IF NOT EXISTS analyses(job INTEGER,created TEXT DEFAULT CURRENT_TIMESTAMP,summary TEXT)")
   columns={r[1] for r in c.execute('PRAGMA table_info(clips)')}
-  for name,definition in [('render_json',"TEXT DEFAULT '{}'"),('series_id',"TEXT DEFAULT ''"),('part','INTEGER DEFAULT 0'),('chat_evidence',"TEXT DEFAULT '{}'")]:
+  for name,definition in [('interest',"TEXT DEFAULT '{}'"),('render_json' ,"TEXT DEFAULT '{}'"),('series_id',"TEXT DEFAULT ''"),('part','INTEGER DEFAULT 0'),('chat_evidence',"TEXT DEFAULT '{}'")]:
    if name not in columns:c.execute(f'ALTER TABLE clips ADD COLUMN {name} {definition}')
   c.execute("UPDATE jobs SET status='interrompido',error='Execução interrompida. Selecione a gravação e gere novamente.' WHERE status IN ('baixando','transcrevendo','editando','preparando')")
 def log(role,message):
@@ -146,7 +324,7 @@ def candidates(segments,count=3,used=()):
   text=' '.join(x['text'].strip() for x in group)
   score=sum(text.lower().count(w) for w in ('como','por que','olha','não acredito','aconteceu','cara','nossa'))+text.count('!')*.3
   score+=min(len(text.split())/max(duration,1),3)
-  out.append({'start':s['start'],'end':end,'text':text,'score':score})
+  item=dict(start=s['start'],end=end,text=text,energy=any(x.get('energy') for x in group),scene=any(x.get('scene') for x in group));item['score']=score+rate(item)['points']/8;out.append(item)
  chosen=[]
  for item in sorted(out,key=lambda x:x['score'],reverse=True):
   if all(item['end']<=v['start'] or item['start']>=v['end'] for v in [*chosen,*used]):chosen.append(item)
@@ -188,14 +366,12 @@ def captions(segments,start,end,path,credit,options=None):
  if o['presentation']=='hook':
   title=hook_text(segments,start,end,o['hook'])
   lines.append('Dialogue: 1,0:00:00.00,'+ass_time(end-start)+',Default,,0,0,0,,{\\an5\\pos(360,90)\\fs32}'+r'\N'.join(clean(t) for t in hook_lines(title)))
- for s in segments:
-  words=[w for w in s.get('words',[]) if w['end']>start and w['start']<end]
-  for i in range(0,len(words),5):
-   chunk=words[i:i+5];a=max(0,chunk[0]['start']-start);b=min(end-start,chunk[-1]['end']-start)
-   if b>a:lines.append(f"Dialogue: 0,{ass_time(a)},{ass_time(b)},Default,,0,0,0,,{clean(' '.join(w['word'].strip() for w in chunk))}")
+ if o['band']=='bottom' and o['presentation']=='hook':lines[-1]=lines[-1].replace('360,90','360,1190')
+ if o['style']=='box':lines[6]=lines[6].replace(',1,3,1,2,',',3,3,1,2,')
+ subtitle_events(lines,segments,start,end,path,o)
  path.write_text('\n'.join(lines),encoding='utf-8')
 
-LAYOUTS={'blur','split50','split30','pip','fill'}
+LAYOUTS={'duo','cover','blur','split50','split30','pip','fill'}
 def validate_render(o):
  import math,re
  layout=o.get('layout','blur')
@@ -216,7 +392,7 @@ def validate_render(o):
  if mode not in ('complete','hook'):raise ValueError('Apresentação inválida')
  hook=' '.join(str(o.get('hook','')).split())
  if len(hook)>80:raise ValueError('Frase: máximo de 80 caracteres')
- return {'presentation':mode,'hook':hook,'position':position,'mark_size':size,'opacity':opacity,'margin':margin,'layout':layout,'watermark':mark,'cam':box(o.get('cam',[0,0,.3,.3])),'game':box(o.get('game',[0,0,1,1]))}
+ return {**extras(o),'presentation':mode,'hook':hook,'position':position,'mark_size':size,'opacity':opacity,'margin':margin,'layout':layout,'watermark':mark,'cam':box(o.get('cam',[0,0,.3,.3])),'game':box(o.get('game',[0,0,1,1]))}
 
 def layout_graph(o):
  def crop(box):
@@ -224,16 +400,20 @@ def layout_graph(o):
   return f'crop=trunc(iw*{w}/2)*2:trunc(ih*{h}/2)*2:trunc(iw*{x}/2)*2:trunc(ih*{y}/2)*2'
  def fit(w,h):return f'scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x101722,setsar=1'
  mode=o['layout'];cam=crop(o['cam']);game=crop(o['game'])
- band=180 if o.get('presentation')=='hook' else 0
- height=1280-band
+ w,h=dimensions(o);band=round(h*.07)*2 if o['presentation']=='hook' else 0
+ height=h-band
  if mode=='blur':
-  g=f'[0:v]split=2[bg][fg];[bg]scale=720:{height}:force_original_aspect_ratio=increase,crop=720:{height},boxblur=20:2[back];[fg]scale=720:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2[front];[back][front]overlay=(W-w)/2:(H-h)/2[content]'
- elif mode in ('split50','split30'):
-  h=(height//2 if mode=='split50' else int(height*.3)//2*2)
-  g=f'[0:v]split=2[c][g];[c]{cam},{fit(720,h)}[top];[g]{game},{fit(720,height-h)}[bottom];[top][bottom]vstack=inputs=2[content]'
- elif mode=='pip':g=f'[0:v]split=2[c][g];[g]{game},{fit(720,height)}[back];[c]{cam},{fit(250,250)}[front];[back][front]overlay=40:150[content]'
- else:g=f'[0:v]{game},{fit(720,height)}[content]'
- return g+f';[content]pad=720:1280:0:{band}:color=0x101722,setsar=1,ass=legendas.ass[v]'
+  g=f'[0:v]split=2[bg][fg];[bg]scale={w}:{height}:force_original_aspect_ratio=increase,crop={w}:{height},boxblur=20:2[back];[fg]scale={w}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2[front];[back][front]overlay=(W-w)/2:(H-h)/2[content]'
+ elif mode in ('split50','split30','duo'):
+  top=int(height*(.3 if mode=='split30' else .5)/2)*2
+  g=f'[0:v]split=2[c][g];[c]{cam},{fit(w,top)}[top];[g]{game},{fit(w,height-top)}[bottom];[top][bottom]vstack=inputs=2[content]'
+ elif mode=='pip':
+  n=int(min(w,height)*o['pipSize']/200)*2
+  g=f"[0:v]split=2[c][g];[g]{game},{fit(w,height)}[back];[c]{cam},{fit(n,n)}[front];[back][front]overlay=(W-w)*{o['pipX']}/100:(H-h)*{o['pipY']}/100[content]"
+ elif mode=='cover':g=f'[0:v]{game},scale={w}:{height}:force_original_aspect_ratio=increase,crop={w}:{height}[content]'
+ else:g=f'[0:v]{game},{fit(w,height)}[content]'
+ y=band if o['band']=='top' else 0
+ return g+f';[content]pad={w}:{h}:0:{y}:color=0x101722,setsar=1,ass=legendas.ass[v]'
 
 def hook_text(segments,start,end,custom=''):
  if custom:return custom
@@ -320,7 +500,7 @@ def make_post(cid,network,topic='',variant=0):
  elif network=='Instagram':description=f'{part}{hook}\n\nTrecho da gravação de {name}.\n'+('Na fala: “'+shorten(excerpt,180)+'”\n' if topic else '')+'\n'+cta
  else:description=f'{title}\n\nTrecho de {name}: '+shorten(text,260)+'\n\n'+cta
  body=f'{description}\n\n{attribution}\n\n{hashtags}'
- result={'network':network,'title':title,'caption':body,'hashtags':hashtags,'note':'Sugestão local baseada na fala deste corte; revise contexto e hashtags. Não consulta tendências em tempo real.','variant':v}
+ result={'hook':hook,'description':description,'credit':attribution,'network':network,'title':title,'caption':body,'hashtags':hashtags,'note':'Sugestão local baseada na fala deste corte; revise contexto e hashtags. Não consulta tendências em tempo real.','variant':v}
  atomic_json(directory/('sugestao-'+network.lower()+'.json'),result)
  (directory/('postagem-'+network.lower()+'.txt')).write_text(body,encoding='utf-8');return result
 
@@ -329,9 +509,16 @@ def render(source,segments,cut,folder,credit,options=None,on_progress=None):
  options=validate_render(options or {})
  graph=layout_graph(options)
  out=folder/'corte.mp4'
- render_run(['ffmpeg','-hide_banner','-loglevel','error','-y','-ss',str(cut['start']),'-i',str(source),'-t',str(cut['end']-cut['start']),'-filter_complex',graph,'-map','[v]','-map','0:a:0','-af','loudnorm=I=-16:TP=-1.5:LRA=11','-c:v','libx264','-preset','veryfast','-crf','22','-pix_fmt','yuv420p','-r','30','-c:a','aac','-ar','48000','-movflags','+faststart',str(out)],cwd=folder,duration=cut['end']-cut['start'],callback=on_progress)
+ args=['ffmpeg','-hide_banner','-loglevel','error','-y','-ss',str(cut['start']),'-i',str(source),'-t',str(cut['end']-cut['start']),'-filter_complex',graph,'-map','[v]','-map','0:a:0','-af','loudnorm=I=-16:TP=-1.5:LRA=11','-c:v','libx264','-preset','veryfast','-crf','22','-pix_fmt','yuv420p','-r','30','-c:a','aac','-ar','48000','-movflags','+faststart',str(out)]
+ args[args.index('-crf')+1]={'normal':'22','draft':'27','high':'18'}[options['quality']]
+ codec=encoder() if options['device']=='auto' else 'libx264'
+ def encode(command):render_run(command,folder,cut['end']-cut['start'],on_progress)
+ if codec=='libx264':encode(args)
+ else:
+  try:encode(args[:args.index('-c:v')]+['-c:v',codec,'-b:v',{'normal':'5M','draft':'3M','high':'9M'}[options['quality']]]+args[args.index('-pix_fmt'):])
+  except RuntimeError:encode(args)
  info=probe(out);v=next(s for s in info['streams'] if s['codec_type']=='video')
- if (v['width'],v['height'])!=(720,1280) or not any(s['codec_type']=='audio' for s in info['streams']):raise RuntimeError('Verificação técnica do vídeo falhou.')
+ if (v['width'],v['height'])!=dimensions(options) or not any(s['codec_type']=='audio' for s in info['streams']):raise RuntimeError('Verificação técnica do vídeo falhou.')
  if abs(float(info['format']['duration'])-(cut['end']-cut['start']))>1:raise RuntimeError('Duração inesperada.')
  return out
 
@@ -378,9 +565,12 @@ def render_run(args,cwd,duration,callback=None):
    proc.stdout.close()
 
 def queue_request(body):
- action=body['action'];count=int(body.get('count',3));mode='chat' if action=='analyze_chat' else ('prepare' if action=='prepare' else body.get('mode','highlights'))
+ action=body['action'];edit=edit_request(body) if action=='edit' else None
+ if edit:
+  body=dict(body,id=clip_path(body['clip_id'])[0]['job'],count=1,mode='edit')
+ count=int(body.get('count',3));mode='chat' if action=='analyze_chat' else ('prepare' if action=='prepare' else body.get('mode','highlights'))
  start=float(body.get('start',0));seconds=int(body.get('seconds',45));speed=body.get('speed',config()['speed'])
- if not 1<=count<=10 or mode not in ('highlights','series','prepare','chat') or not math.isfinite(start) or not 0<=start<=86400 or not 15<=seconds<=120 or speed not in ('fast','quality'):raise ValueError('Escolha 1 a 10 vídeos e duração de 15 a 120 segundos.')
+ if not 1<=count<=10 or mode not in ('highlights','series','prepare','chat','edit') or (mode=='edit' and not edit) or not math.isfinite(start) or not 0<=start<=86400 or not 15<=seconds<=120 or speed not in ('fast','quality'):raise ValueError('Escolha 1 a 10 vídeos e duração de 15 a 120 segundos.')
  search_start=float(body.get('search_start',0))
  if not math.isfinite(search_start) or not 0<=search_start<=86400:raise ValueError('Início de busca inválido')
  options=validate_render(body.get('render',{}));sid='';part=1
@@ -399,7 +589,7 @@ def queue_request(body):
   row=c.execute('SELECT status,archived FROM jobs WHERE id=?',(j,)).fetchone()
   if not row or row['archived'] or row['status'] not in ('revisao','erro','interrompido','aguardando'):raise ValueError('Aguarde a conclusão do trabalho desta gravação.')
   folder=DATA/str(j);folder.mkdir(exist_ok=True)
-  atomic_json(folder/'request.json',{'mode':mode,'count':count,'start':start,'seconds':seconds,'speed':speed,'render':options,'series_id':sid,'part':part,'use_chat':bool(body.get('use_chat',True)),'refresh_chat':action=='analyze_chat','allow_repeat':bool(body.get('allow_repeat',False)),'search_start':float(body.get('search_start',0))})
+  atomic_json(folder/'request.json',{'edit':edit,'mode':mode,'count':count,'start':start,'seconds':seconds,'speed':speed,'render':options,'series_id':sid,'part':part,'use_chat':bool(body.get('use_chat',True)),'refresh_chat':action=='analyze_chat','allow_repeat':bool(body.get('allow_repeat',False)),'search_start':float(body.get('search_start',0))})
   c.execute("UPDATE jobs SET status='fila',error='' WHERE id=?",(j,))
  with PROGRESS_LOCK:PROGRESS.pop(j,None)
  progress(j,'fila',None,detail='Aguardando o trabalho anterior',total=count,completed=0)
@@ -410,7 +600,11 @@ def transcribe_window(source,folder,start,end,speed,j):
  name='base' if speed=='fast' else 'small'
  signature=hashlib.sha256(f'{Path(source).stat().st_size}:{Path(source).stat().st_mtime_ns}:{name}:{start:.3f}:{end:.3f}'.encode()).hexdigest()[:24]
  path=folder/('bloco-'+signature+'.json')
- if path.exists():return json.loads(path.read_text(encoding='utf-8'))
+ if path.exists():
+  cached=json.loads(path.read_text(encoding='utf-8'))
+  if cached and 'scene' not in cached[0]:
+   signals(source,start,end,cached);atomic_json(path,cached)
+  return cached
  progress(j,'preparando',None,detail=f'Extraindo áudio: {int(start)}–{int(end)} s')
  audio=folder/'bloco.wav'
  run(['ffmpeg','-v','error','-y','-ss',str(start),'-i',str(source),'-t',str(end-start),'-vn','-ac','1','-ar','16000',str(audio)])
@@ -422,8 +616,10 @@ def transcribe_window(source,folder,start,end,speed,j):
  result,_=MODEL.transcribe(str(audio),language='pt',word_timestamps=True,vad_filter=True,beam_size=1 if speed=='fast' else 5,condition_on_previous_text=False)
  segments=[]
  for s in result:
+  checkpoint(j)
   segments.append({'start':s.start+start,'end':s.end+start,'text':s.text,'words':[{'start':w.start+start,'end':w.end+start,'word':w.word} for w in (s.words or [])]})
   progress(j,'transcrevendo',s.end/max(end-start,.01)*100,detail=f'Áudio {int(start)}–{int(end)} s',unit=str(start))
+ signals(source,start,end,segments)
  atomic_json(path,segments);audio.unlink(missing_ok=True)
  progress(j,'transcrevendo',100,detail='Bloco transcrito e salvo',unit=str(start));return segments
 
@@ -500,6 +696,7 @@ def download_chat_replay(url,directory,j):
   proc=subprocess.Popen(args,stdout=output,stderr=output);started=time.monotonic()
   try:
    while proc.poll() is None:
+    checkpoint(j)
     if time.monotonic()-started>CHAT_DOWNLOAD_TIMEOUT:raise TimeoutError('Chat demorou mais de 2 minutos; análise da fala será usada.')
     size=0
     for p in directory.iterdir():
@@ -561,10 +758,12 @@ def chat_summary(job,folder,duration,force=False):
     progress(job['id'],'chat',None,detail='Comparando atividade local e filtrando repetições.')
     report=retry_chat_read(path,duration)
    else:report={'status':'indisponivel','message':'Esta gravação não disponibilizou replay do chat. Será usada a fala.','peaks':[]}
+  except Interrupted:raise
   except Exception as e:report={'status':'indisponivel','message':'Chat indisponível; será usada somente a fala. Motivo: '+str(e)[:300],'peaks':[]}
   finally:
    if directory is not None and not cleanup_chat_directory(directory):log('Pesquisador','Windows manteve um temporário do chat bloqueado; limpeza adiada. O resultado da análise foi preservado.')
  report.update(schema=CHAT_SCHEMA,source=job['source'],duration=duration,checked_at=time.time())
+ with db() as c:c.execute("INSERT INTO analyses(job,summary) VALUES (?,?)",(job['id'],report['message']+' · '+str(len(report.get('peaks',[])))+' picos'))
  atomic_json(cache,report)
  save_chat_summary(job['id'],report)
  log('Pesquisador','Chat: '+report['message']);return report
@@ -605,6 +804,7 @@ def process(job):
   status(j,'baixando');log('Pesquisador','Obtendo: '+job['title'])
   from yt_dlp import YoutubeDL
   def download_progress(d):
+   checkpoint(j)
    total=d.get('total_bytes') or d.get('total_bytes_estimate');pct=d.get('downloaded_bytes',0)/total*100 if total else None
    progress(j,'baixando',pct,detail='Download da faixa de vídeo/áudio; depois os arquivos serão unidos.',unit=d.get('filename',''))
   opts={'outtmpl':str(folder/'origem.%(ext)s'),'format':'bv*[height<=720]+ba/b[height<=720]','merge_output_format':'mp4','noplaylist':True,'socket_timeout':30,'retries':1,'fragment_retries':1,'max_filesize':2_000_000_000,'quiet':True,'progress_hooks':[download_progress]}
@@ -626,6 +826,7 @@ def process(job):
  with db() as c:c.execute('UPDATE jobs SET duration=? WHERE id=?',(duration,j))
  if duration>cfg['max_source_minutes']*60:raise RuntimeError('Gravação acima do limite. Ajuste em Configurações avançadas.')
  if not any(s['codec_type']=='audio' for s in info['streams']):raise RuntimeError('Vídeo sem áudio.')
+ checkpoint(j)
  if request.get('mode')=='prepare':
   request_path.unlink(missing_ok=True);status(j,'aguardando');progress(j,'concluido',100,detail='Prévia pronta; escolha formato e gere os cortes.');return
  report={'peaks':[]}
@@ -640,21 +841,25 @@ def process(job):
  if start>=duration:raise RuntimeError('O ponto inicial está depois do fim da gravação.')
  full=folder/'transcricao.json';segments=json.loads(full.read_text(encoding='utf-8')) if full.exists() else []
  status(j,'transcrevendo');log('Editor',f'Análise por blocos ({speed}); pedido de {count} corte(s).')
- if series:
+ if request.get('edit'):cuts=[request['edit']]
+ elif series:
   if not full.exists():segments=transcribe_window(source,folder,start,min(duration,start+count*seconds),speed,j)
   cuts=continuous_cuts(segments,start,seconds,count,duration)
   if any(a['start']<b['end'] and a['end']>b['start'] for a in cuts for b in used):raise RuntimeError('A sequência cruza um trecho já usado. Escolha outro início na linha do tempo ou marque Permitir repetir.')
  else:
-  report={**report,'peaks':[x for x in report.get('peaks',[]) if max(0,math.floor(x['time']-25))>=start]}
-  chatcuts=cuts_from_chat(report,used,count,duration)
+  eligible={**report,'peaks':[x for x in report.get('peaks',[]) if max(0,math.floor(x['time']-25))>=start]}
+  chatcuts=cuts_from_chat(eligible,used,count,duration)
   for cut in chatcuts:
+   checkpoint(j)
    window=segments if full.exists() else transcribe_window(source,folder,max(start,cut['start']-10),min(duration,cut['end']+10),speed,j)
    align_chat_cut(cut,window,[*used,*[x for x in chatcuts if x is not cut]],duration,start)
+   for signal in ('energy','scene'):cut[signal]=any(x.get(signal) for x in window if x['end']>cut['start'] and x['start']<cut['end'])
    cut['_segments']=window
    cut['text']=' '.join(x['text'].strip() for x in window if x['end']>cut['start'] and x['start']<cut['end']) or 'Momento de reação do chat — sem fala detectada'
   remaining=count-len(chatcuts);segments=[x for x in segments if x['start']>=start];speechcuts=candidates(segments,remaining,[*used,*chatcuts]) if full.exists() and remaining else []
   cursor=start
   while len(speechcuts)<remaining and not full.exists() and cursor<duration:
+   checkpoint(j)
    end=min(duration,cursor+180)
    covered=any(x['start']<=cursor and x['end']>=end for x in used)
    if not covered:segments.extend(transcribe_window(source,folder,cursor,end,speed,j))
@@ -668,15 +873,21 @@ def process(job):
  sid=request.get('series_id') or ('serie-'+secrets.token_hex(6) if series else '');first=request.get('part',1);batch=secrets.token_hex(5)
  status(j,'editando')
  for i,cut in enumerate(cuts):
+  checkpoint(j)
   part=first+i if series else 0
   progress(j,'editando',0,detail=f'Corte {i+1}/{len(cuts)}',unit=str(i),total=len(cuts),requested=count,completed=i,clip_index=i+1)
-  def on_frame(pc):progress(j,'editando',pc,detail=f'Corte {i+1}/{len(cuts)}',unit=str(i),total=len(cuts),completed=i,clip_index=i+1)
+  def on_frame(pc):checkpoint(j);progress(j,'editando',pc,detail=f'Corte {i+1}/{len(cuts)}',unit=str(i),total=len(cuts),completed=i,clip_index=i+1)
   out=render(source,cut.get('_segments',segments),cut,ROOT/'saida'/f'{j:04d}_{batch}_{i+1}',options['watermark']+(f' · Parte {part}' if series else ''),options,on_frame)
   title=(f'Parte {part} — ' if series else '')+' '.join(cut['text'].split()[:12])
   context={'text':cut['text'],'source':job['source'],'credit':credit,'series':series,'part':part,'render':options,'chat':cut.get('chat',{})}
   atomic_json(out.parent/'contexto.json',context)
   with db() as c:
    cur=c.execute('INSERT INTO clips(job,file,title,start,end,render_json,series_id,part,chat_evidence) VALUES (?,?,?,?,?,?,?,?,?)',(j,str(out.relative_to(ROOT/'saida')),title,cut['start'],cut['end'],json.dumps(options),sid,part,json.dumps(cut.get('chat',{}))));cid=cur.lastrowid
+   c.execute('UPDATE clips SET interest=? WHERE id=?',(json.dumps({**rate(cut),'parent':cut.get('parent')}),cid))
+  if i+1<len(cuts):
+   request.update(count=len(cuts)-i-1,part=part+1,series_id=sid)
+   if series:request['start']=cut['end']
+   atomic_json(request_path,request)
   make_post(cid,'TikTok')
   progress(j,'editando',100,detail=f'Corte {i+1}/{len(cuts)} pronto',unit=str(i),completed=i+1)
  request_path.unlink(missing_ok=True);status(j,'revisao');progress(j,'concluido',100,detail=f'{len(cuts)} de {count} corte(s) prontos para revisão.',completed=len(cuts),total=len(cuts))
@@ -707,12 +918,83 @@ def worker():
      except Exception as e:log('Pesquisador','Monitor: '+str(e))
     with db() as c:
      count=c.execute("SELECT count(*) FROM jobs WHERE date(started)=date('now') AND status NOT IN ('fila','erro','interrompido')").fetchone()[0]
-     job=c.execute("SELECT * FROM jobs WHERE status='fila' ORDER BY id LIMIT 1").fetchone()
+     c.execute('BEGIN IMMEDIATE')
+     job=c.execute("SELECT * FROM jobs WHERE status='fila' AND archived=0 ORDER BY id LIMIT 1").fetchone()
+     if job:c.execute("UPDATE jobs SET status='preparando' WHERE id=?",(job['id'],))
     if job:
-     try:process(job)
+     try:work(job)
      except Exception as e:progress(job['id'],'erro',None,detail=str(e));status(job['id'],'erro',str(e));log('Coordenador','Falha registrada, sem repetição automática: '+str(e))
   except Exception as e:log('Coordenador',str(e))
   WAKE.wait(10);WAKE.clear()
+
+# OAuth client secrets and access tokens never enter browser state or the database.
+OAUTH={}
+REDIRECT='http://127.0.0.1:8765/oauth/google'
+def google_client():
+ try:return json.loads((DATA/'google-desktop.json').read_text(encoding='utf-8'))['installed']
+ except (OSError,KeyError,ValueError):raise ValueError('Salve o JSON OAuth de cliente para computador em dados/google-desktop.json.')
+def auth_start():
+ client=google_client();state=secrets.token_urlsafe(32);verifier=secrets.token_urlsafe(64)
+ OAUTH['pending']=(state,verifier,time.monotonic()+300)
+ challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
+ return {'url':'https://accounts.google.com/o/oauth2/v2/auth?'+urllib.parse.urlencode(dict(client_id=client['client_id'],redirect_uri=REDIRECT,response_type='code',scope='https://www.googleapis.com/auth/youtube.upload',state=state,code_challenge=challenge,code_challenge_method='S256',prompt='select_account'))}
+def auth_finish(query):
+ pending=OAUTH.get('pending')
+ if not pending or pending[2]<time.monotonic() or not secrets.compare_digest(query.get('state',[''])[0],pending[0]):raise ValueError()
+ OAUTH.pop('pending');c=google_client()
+ form=dict(client_id=c['client_id'],client_secret=c.get('client_secret',''),redirect_uri=REDIRECT,grant_type='authorization_code',code=query['code'][0],code_verifier=pending[1])
+ with urllib.request.urlopen('https://oauth2.googleapis.com/token',urllib.parse.urlencode(form).encode(),timeout=20) as r:data=json.load(r)
+ OAUTH['youtube']=(data['access_token'],time.monotonic()+int(data['expires_in'])-30)
+
+def send_reviewed(body):
+ clip,p=clip_path(body['id'])
+ if clip['status']!='aprovado' or body.get('confirmed') is not True:raise ValueError('Aprove o corte e confirme o destino antes de enviar.')
+ try:import requests
+ except ImportError:raise ValueError('Execute INSTALAR.bat para completar as dependências de publicação.')
+ network=body['network'];size=p.stat().st_size
+ def require(key):
+  v=os.getenv(key)
+  if not v:raise ValueError('Configure '+key+' localmente com as credenciais do aplicativo autorizado.')
+  return v
+ def check(r):
+  if not 200<=r.status_code<300:raise ValueError('A plataforma recusou a operação (HTTP '+str(r.status_code)+'). Confira conta e permissões antes de repetir.')
+  return r
+ def post(url,token,data,extra=None):
+  return check(requests.post(url,json=data,headers={'Authorization':'Bearer '+token,**(extra or {})},timeout=35,allow_redirects=False))
+ try:
+  if network=='YouTube':
+   token,expiry=OAUTH.get('youtube',('',0))
+   if expiry<=time.monotonic():raise ValueError('Conecte o YouTube em Configurações antes de enviar.')
+   r=post('https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',token,{'snippet':{'title':body['title'][:100],'description':body['caption'][:4500]},'status':{'privacyStatus':'private'}},{'X-Upload-Content-Length':str(size),'X-Upload-Content-Type':'video/mp4'})
+   url=r.headers['Location'];u=urllib.parse.urlparse(url)
+   if u.scheme!='https' or not (u.hostname or '').endswith('.googleapis.com'):raise ValueError('Destino de envio inesperado.')
+   with p.open('rb') as f:check(requests.put(url,data=f,headers={'Content-Type':'video/mp4'},timeout=180,allow_redirects=False))
+   return {'message':'Vídeo enviado como privado ao YouTube. Confira no Studio.'}
+  if network=='TikTok':
+   token=require('CORTES_TIKTOK_TOKEN');chunk=min(size,10*1024*1024);count=size//chunk
+   response=post('https://open.tiktokapis.com/v2/post/publish/inbox/video/init/',token,{'source_info':dict(source='FILE_UPLOAD',video_size=size,chunk_size=chunk,total_chunk_count=count)}).json()
+   url=response['data']['upload_url']
+   if not url.startswith('https://'):raise ValueError('Destino inválido')
+   with p.open('rb') as f:
+    for i in range(count):
+     a=f.tell();buf=f.read(chunk if i<count-1 else size-a)
+     check(requests.put(url,data=buf,headers={'Content-Type':'video/mp4','Content-Range':f'bytes {a}-{a+len(buf)-1}/{size}'},timeout=120,allow_redirects=False))
+   return {'message':'Envio concluído. Confira a caixa de entrada do TikTok para finalizar a postagem.'}
+  if network=='Instagram':
+   token=require('CORTES_IG_TOKEN');uid=require('CORTES_IG_USER_ID');url=body.get('video_url','')
+   if not uid.isdigit() or not url.startswith('https://'):raise ValueError('Informe a URL HTTPS pública do MP4 aprovado e o ID da conta profissional.')
+   base='https://graph.instagram.com/v23.0/'+uid
+   container=post(base+'/media',token,dict(media_type='REELS',video_url=url,caption=body['caption'][:2200])).json()['id']
+   for _ in range(15):
+    time.sleep(4)
+    state=check(requests.get('https://graph.instagram.com/v23.0/'+container,params={'fields':'status_code'},headers={'Authorization':'Bearer '+token},timeout=15,allow_redirects=False)).json()['status_code']
+    if state=='FINISHED':break
+    if state in ('ERROR','EXPIRED'):raise ValueError('Instagram não processou o arquivo informado.')
+   else:raise ValueError('Processamento ainda pendente. Nenhum pedido de publicação enviado.')
+   post(base+'/media_publish',token,dict(creation_id=container)).json()['id']
+   return {'message':'Publicação aceita pelo Instagram.'}
+  raise ValueError('Destino inválido')
+ except (requests.RequestException,KeyError):raise ValueError('Resposta incompleta da plataforma. Verifique a conta antes de tentar novamente.')
 
 class Handler(BaseHTTPRequestHandler):
  def log_message(self,*args):pass
@@ -745,19 +1027,50 @@ class Handler(BaseHTTPRequestHandler):
  def do_GET(self):
   if self.headers.get('Host') not in ('127.0.0.1:8765','localhost:8765'):return self.send({'error':'Host inválido'},403)
   path=urllib.parse.urlparse(self.path).path
+  if path=='/oauth/google':
+   try:
+    auth_finish(urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query));self.send({'message':'YouTube conectado nesta sessão. Volte ao Cortes Studio.'})
+   except Exception:self.send({'error':'Autorização não concluída. Inicie novamente pelo aplicativo.'},400)
+   return
   if path=='/':
    body=(ROOT/'templates'/'index.html').read_text(encoding='utf-8').replace('__TOKEN__',TOKEN).encode();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.end_headers();self.wfile.write(body)
   elif path=='/api/state':
-   with db() as c:self.send({'version':VERSION,'config':config(),'jobs':[dict(r) for r in c.execute('SELECT * FROM jobs ORDER BY id DESC LIMIT 300')],'clips':[dict(r) for r in c.execute('SELECT * FROM clips ORDER BY id DESC LIMIT 2000')],'progress':progress_snapshot(),'events':[dict(r) for r in c.execute('SELECT * FROM events ORDER BY id DESC LIMIT 15')]})
+   with db() as c:self.send({'version':VERSION,'config':config(),'jobs':[dict(r) for r in c.execute('SELECT * FROM jobs ORDER BY id DESC LIMIT 300')],'clips':[dict(r) for r in c.execute('SELECT * FROM clips ORDER BY id DESC LIMIT 2000')], 'analyses':[dict(r) for r in c.execute('SELECT * FROM analyses ORDER BY rowid DESC LIMIT 100')],'progress':progress_snapshot(),'events':[dict(r) for r in c.execute('SELECT * FROM events ORDER BY id DESC LIMIT 15')]})
   elif path.startswith('/api/timeline/'):
    try:self.send(timeline(int(path.rsplit('/',1)[-1])))
    except Exception as e:self.send({'error':str(e)},400)
+  elif path.startswith('/thumb/'):
+   try:
+    j=int(path.split('/')[-1]);p=DATA/str(j)/'miniatura.jpg'
+    if not p.exists():
+     with THUMB_LOCK:
+      if not p.exists():
+       p.parent.mkdir(exist_ok=True);p.write_bytes(preview_frame(source_for(j),0))
+    body=p.read_bytes();self.send_response(200);self.send_header('Content-Type','image/jpeg');self.end_headers();self.wfile.write(body)
+   except Exception:self.send({'error':'Miniatura indisponível'},404)
   elif path.startswith('/frame/'):
    try:
     j=int(path.split('/')[-1]);t=float(urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get('t',['0'])[0]);src=source_for(j)
     body=preview_frame(src,t)
     self.send_response(200);self.send_header('Content-Type','image/jpeg');self.end_headers();self.wfile.write(body)
    except Exception as e:self.send({'error':str(e)},400)
+  elif path.startswith(('/srt/','/bundle/')):
+   try:
+    ids=[int(x) for x in path.split('/')[-1].split(',')]
+    if not 1<=len(ids)<=100:raise ValueError()
+    with tempfile.SpooledTemporaryFile(max_size=8000000) as f:
+     if path.startswith('/srt/'):
+      subtitle=clip_path(ids[0])[1].parent/'legendas.srt'
+      f.write(subtitle.read_bytes());name='legendas.srt'
+     else:
+      name='cortes.zip'
+      with zipfile.ZipFile(f,'w') as z:
+       for cid in ids:
+        r,p=clip_path(cid);z.write(p,f'corte-{cid}.mp4')
+        for item in p.parent.glob('postagem-*.txt'):z.write(item,f'{cid}/{item.name}')
+        if (p.parent/'legendas.srt').exists():z.write(p.parent/'legendas.srt',f'corte-{cid}.srt')
+     self.send_response(200);self.send_header('Content-Disposition','attachment; filename='+name);self.send_header('Content-Length',str(f.tell()));self.end_headers();f.seek(0);shutil.copyfileobj(f,self.wfile)
+   except (ValueError,OSError):self.send({'error':'Arquivo indisponível. Gere uma nova versão do corte.'},404)
   elif path.startswith('/video/'):
    try:
     cid=int(path.split('/')[-1])
@@ -771,9 +1084,22 @@ class Handler(BaseHTTPRequestHandler):
   if self.headers.get('Host') not in ('127.0.0.1:8765','localhost:8765') or self.headers.get('X-Token')!=TOKEN:return self.send({'error':'Acesso negado'},403)
   try:
    n=int(self.headers.get('Content-Length','0'))
-   if not 0<n<10000:raise ValueError('Pedido inválido')
+   if not 0<n<200000:raise ValueError('Pedido inválido')
    body=json.loads(self.rfile.read(n));action=body['action']
+   if action=='auth':return self.send(auth_start())
+   if action=='logout':
+    OAUTH.clear();return self.send({'message':'Sessão local encerrada.'})
+   if action=='publish':return self.send(send_reviewed(body))
+   if action=='detect':return self.send(framing_suggestion(int(body['id']),float(body['t']),body.get('duo')))
+   if action=='control':return self.send(control(int(body['id']),body['command']))
+   if action=='edit_info':return self.send(edit_info(body['clip_id']))
+   if action=='install_cv':
+    if sys.prefix==sys.base_prefix:raise ValueError('Use INICIAR.bat para ativar o ambiente do aplicativo.')
+    run([sys.executable,'-m','pip','install','--only-binary=:all:','--no-deps','opencv-python-headless==4.11.0.86'],240)
+    install_detector()
+    return self.send({'message':'Detecção instalada. Tente sugerir o enquadramento.'})
    if action=='config':
+
     with CONFIG_LOCK:
      cfg=config()
      for k in ('monitor','paused'):
@@ -797,6 +1123,8 @@ class Handler(BaseHTTPRequestHandler):
       if not name or not credit:raise ValueError('Preencha nome e crédito')
       if channel and not re.fullmatch(r'UC[A-Za-z0-9_-]{22}',channel):raise ValueError('ID de canal inválido: use UC seguido de 22 caracteres, ou deixe vazio para arquivos locais/links.')
       pid=secrets.token_hex(8);cfg['profiles'].append({'id':pid,'name':name,'channel_id':channel,'credit':credit});cfg['active_profile']=pid
+     if 'render' in body:
+      cfg.setdefault('brands',{})[cfg['active_profile']]=cfg['render']
      tmp=CFG.with_suffix('.tmp');tmp.write_text(json.dumps(cfg,ensure_ascii=False,indent=2),encoding='utf-8');tmp.replace(CFG)
    elif action=='updates':
     import updater
@@ -813,7 +1141,7 @@ class Handler(BaseHTTPRequestHandler):
     with db() as c:c.execute('UPDATE jobs SET framing=? WHERE id=?',(json.dumps(value),int(body['id'])))
    elif action=='caption':
     return self.send(make_post(int(body['id']),body['network'],body.get('topic',''),body.get('variant',0)))
-   elif action in ('generate','prepare','continue','analyze_chat'):
+   elif action in ('edit','generate','prepare','continue','analyze_chat'):
     return self.send(queue_request(body))
    elif action=='retry':
     with db() as c:c.execute("UPDATE jobs SET status='fila',error='' WHERE id=? AND status IN ('erro','interrompido')",(int(body['id']),))

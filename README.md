@@ -1,3 +1,37 @@
+# Cortes Studio · 0.10.0
+
+Estúdio local para Windows com Python 3.11, FFmpeg e FFprobe. O usuário mantém as fontes e os arquivos de saída no computador.
+
+## Primeiro corte
+
+1. Abra INICIAR.bat. Para atualizar uma instalação existente, vá a Configurações avançadas → Verificar atualizações. Aguarde o fim da tarefa e recarregue a página com Ctrl+F5.
+2. Selecione o streamer, adicione uma URL pública compatível ou coloque a gravação em entrada. Na biblioteca, escolha a gravação e prepare a prévia.
+3. Escolha a modalidade e o formato. Para separar o rosto, carregue um quadro e arraste sobre a webcam. Para usar a sugestão, ative a detecção em Configurações. Essa instalação opcional requer internet e o ambiente .venv do app. Baixa OpenCV 4.11 e o modelo [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet), com verificação SHA-256 do modelo. A imagem é analisada localmente. A região de jogo é uma estimativa geométrica. A detecção usa um quadro fixo e pode errar ou excluir parte da cena. Confira antes de gerar.
+4. Em Legendas, formato de exportação e posição da webcam, selecione o estilo, as cores, a quantidade de palavras, a proporção e a qualidade. O modo Preencher tela recorta bordas. Imagem inteira preserva a área escolhida. Para duas pessoas, selecione a primeira em Webcam e a segunda em Jogo. O texto da prévia é ilustrativo. Margens, fontes e quebras podem mudar no MP4. Aumentar a resolução não recupera detalhes.
+5. Gere de 1 a 10 cortes. O controle Pausar trabalho age em pontos de parada seguros. Uma etapa sem atualização de progresso pode demorar para interromper. Retomar reaproveita blocos e partes já concluídas, podendo recomeçar a etapa interrompida. Cancelar mantém os cortes finalizados. O processamento pesado da fila é serial.
+6. Em Meus cortes, abra Editar corte. Arraste os controles de início e fim dentro do intervalo existente, ajuste os textos e configure o visual abaixo. Salve uma cópia. O original continua disponível. É preciso manter a fonte acessível. A cópia editada é independente da série. ZIP usa o filtro ativo, limitado a 100 cortes. O SRT é criado nas novas renderizações. Para cortes anteriores, gere uma cópia com as legendas importadas do ASS.
+7. A nota é um indicador local baseado em fala, frases completas, mudanças de volume e imagem e dados do chat quando disponíveis. Risadas são inferidas por texto. A busca por blocos termina ao encontrar material suficiente. O resultado não mede viralização nem cobre necessariamente a live inteira. O chat depende do replay público do YouTube. Para Twitch e Kick o app utiliza fala e sinais do vídeo. Não foi verificada API pública de histórico VOD equivalente. Fontes podem ter bloqueios, limites ou exigir autorização.
+
+## Publicação experimental
+
+Não há postagem agendada. A aprovação de um corte libera Revisar envio depois de gerar a postagem da rede. O usuário confirma o destino. O servidor também confere a aprovação. Nenhuma integração externa foi homologada com contas reais. Antes de repetir um envio com erro de rede, confira a conta.
+
+- YouTube usa um aplicativo OAuth para computador com YouTube Data API habilitada. Guarde o JSON baixado em dados/google-desktop.json. Clique em Conectar YouTube e autorize no navegador. A sessão usa PKCE e estado de uso único. O token de acesso fica em memória até expirar ou reiniciar. O envio é privado.
+- TikTok usa o token autorizado de video.upload na variável de ambiente CORTES_TIKTOK_TOKEN. Envia o vídeo para a caixa de entrada. Finalize o texto e a publicação no TikTok.
+- Instagram usa conta profissional, Instagram Login e autorização para publicação. Defina CORTES_IG_TOKEN e CORTES_IG_USER_ID no ambiente do processo. Informe um endereço HTTPS público que contenha exatamente o MP4 aprovado. A Meta buscará esse endereço. Confira antes de confirmar, pois a operação solicita publicação real. O app não hospeda o arquivo nem verifica se o vídeo remoto é idêntico.
+- Obtenha as credenciais pelos portais oficiais. Nunca coloque tokens no GitHub. A emissão e a renovação de tokens de Instagram e TikTok são externas. O app usa requests, normalmente fornecido por yt-dlp[default]. Em instalações sem essa dependência, verifique o ambiente antes de usar os envios.
+
+## Referências de produto
+
+O desenho reúne a seleção por sinais de [OpusClip](https://www.opus.pro/clipanything), a revisão de enquadramento do [Klap](https://klap.app/how-it-works), a edição por texto do [Vizard](https://help.vizard.ai/) e [Descript](https://www.descript.com/), preferências de [Riverside](https://riverside.com/magic-clips), estilos de [Captions](https://captions.ai/styles), legendas separadas de [VEED](https://www.veed.io/tools/subtitle-editor/srt-editor) e o fluxo de gravações de jogos do [Eklipse](https://eklipse.gg/). O código e o visual são próprios.
+
+## Testes e recuperação
+
+Execute python -m unittest discover -v. Para a interface, use tests/ui_smoke.py com Playwright e CHROMIUM_PATH configurado. O atualizador substitui apenas app.py, updater.py e templates/index.html. A versão que já está instalada executa a atualização. A partir do atualizador 0.10.0, as próximas instalações também guardam uma cópia da configuração e do SQLite em backups. Falha de cópia restaura os arquivos de programa. Para recuperação manual, feche o programa e recupere os arquivos da pasta de backup da versão desejada. Preserve os dados recentes antes de restaurar um banco mais antigo.
+
+
+## Histórico anterior
+
 # Cortes Studio 0.7.0
 
 Aplicativo local Windows/Python para transformar gravações em cortes verticais. Sem envio automático para redes sociais.
