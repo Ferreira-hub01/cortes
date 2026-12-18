@@ -1,17 +1,17 @@
 {
-  "version": "0.10.0",
+  "version": "0.11.0",
   "files": {
     "app.py": {
-      "url": "https://raw.githubusercontent.com/Ferreira-hub01/cortes/cb7ed88e6e1ba048bd4b43460423be1ffcdd40fb/releases/0.10.0/app.py",
-      "sha256": "3b4acfd75b8fe6a6ac9adc40bbd67639d350ba75cf90b019b22c1ad3e5b2e346"
+      "url": "https://raw.githubusercontent.com/Ferreira-hub01/cortes/9b36de071041c9187b2558090544423dbe142353/releases/0.11.0/app.py",
+      "sha256": "0a9bbfea188ff34c2c5ca48698bcb0f61e880398f1fd8ef2c142a4449444324a"
     },
     "updater.py": {
-      "url": "https://raw.githubusercontent.com/Ferreira-hub01/cortes/cb7ed88e6e1ba048bd4b43460423be1ffcdd40fb/releases/0.10.0/updater.py",
+      "url": "https://raw.githubusercontent.com/Ferreira-hub01/cortes/9b36de071041c9187b2558090544423dbe142353/releases/0.11.0/updater.py",
       "sha256": "5621e2de77ce5777b233c61b8f7c5fdb513ed860ff69cd4e50edf95ca8e5eee7"
     },
     "templates/index.html": {
-      "url": "https://raw.githubusercontent.com/Ferreira-hub01/cortes/cb7ed88e6e1ba048bd4b43460423be1ffcdd40fb/releases/0.10.0/templates/index.html",
-      "sha256": "030c7ff5e45fe2c5628c3506e7e70ffbf09ce577d6311cec60672f60e2f80dc0"
+      "url": "https://raw.githubusercontent.com/Ferreira-hub01/cortes/9b36de071041c9187b2558090544423dbe142353/releases/0.11.0/templates/index.html",
+      "sha256": "1190810be4264aebc62f75bfba22346b6a32a8d3644792849c7bc50c23982b60"
     }
   }
 }
