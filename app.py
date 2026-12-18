@@ -1,4 +1,4 @@
-"""Cortes Studio — local workers. Python 3.11+. No social publishing adapter installed."""
+"""Cortes Studio — local workers. Python 3.11+."""
 import math, re, tempfile, collections, unicodedata
 import hashlib, json, os, secrets, shutil, sqlite3, subprocess, sys, threading, time, webbrowser
 import urllib.request, urllib.parse, xml.etree.ElementTree as ET
@@ -11,7 +11,7 @@ for name in ('entrada','saida'): (ROOT/name).mkdir(exist_ok=True)
 TOKEN=secrets.token_urlsafe(32)
 STOP=threading.Event(); WAKE=threading.Event(); MODEL=None; MODEL_NAME=None
 PROGRESS={}; PROGRESS_LOCK=threading.RLock(); CONFIG_LOCK=threading.RLock(); UPDATE_REQUEST=threading.Event()
-VERSION='0.10.0'
+VERSION='0.11.0'
 CFG=ROOT/'config.json'
 DEFAULT={'channel_id':'UCnYjd7cPNluC7Hi9AZrBNMw','monitor':False,'paused':False,'poll_minutes':30,'max_sources_per_day':1,'clips_per_video':3,'model':'small','max_source_minutes':30,'source_credit':'LOUD Coringa · @LOUDCoringa','permission':'Autorização informada pelo usuário; condições não verificadas pelo aplicativo.'}
 if not CFG.exists(): CFG.write_text(json.dumps(DEFAULT,ensure_ascii=False,indent=2),encoding='utf-8')
@@ -217,6 +217,19 @@ def init():
   for name,definition in [('interest',"TEXT DEFAULT '{}'"),('render_json' ,"TEXT DEFAULT '{}'"),('series_id',"TEXT DEFAULT ''"),('part','INTEGER DEFAULT 0'),('chat_evidence',"TEXT DEFAULT '{}'")]:
    if name not in columns:c.execute(f'ALTER TABLE clips ADD COLUMN {name} {definition}')
   c.execute("UPDATE jobs SET status='interrompido',error='Execução interrompida. Selecione a gravação e gere novamente.' WHERE status IN ('baixando','transcrevendo','editando','preparando')")
+  if 'created_at' not in columns:c.execute('ALTER TABLE clips ADD COLUMN created_at TEXT')
+  c.executescript('''
+   CREATE INDEX IF NOT EXISTS idx_creation ON clips(created_at);
+   CREATE INDEX IF NOT EXISTS idx_job ON clips(job,start,end);
+   CREATE INDEX IF NOT EXISTS idx_series ON clips(series_id,part);
+   CREATE TRIGGER IF NOT EXISTS clip_clock AFTER INSERT ON clips WHEN NEW.created_at IS NULL
+   BEGIN UPDATE clips SET created_at=CURRENT_TIMESTAMP WHERE id=NEW.id; END;
+   CREATE TABLE IF NOT EXISTS versions(version TEXT PRIMARY KEY,installed TEXT DEFAULT CURRENT_TIMESTAMP);
+  ''')
+ distribution_init()
+ growth_init()
+ radar_init()
+ with db() as c:c.execute('INSERT OR IGNORE INTO versions(version) VALUES(?)',(VERSION,))
 def log(role,message):
  with db() as c:c.execute('INSERT INTO events(role,message) VALUES (?,?)',(role,message[:1500]))
 def add(source,title,pid=None):
@@ -235,7 +248,7 @@ def used_intervals(j):
   row=c.execute('SELECT source FROM jobs WHERE id=?',(j,)).fetchone()
   if not row:raise ValueError('Gravação não encontrada')
   key=source_key(row['source']);ids=[r['id'] for r in c.execute('SELECT id,source FROM jobs') if source_key(r['source'])==key]
-  return [dict(r) for r in c.execute('SELECT start,end FROM clips WHERE job IN ('+','.join('?' for _ in ids)+')',ids)]
+  return [dict(r) for r in c.execute('SELECT start,end FROM clips WHERE job IN ('+','.join('?' for _ in ids)+') ORDER BY id',ids)]
 
 def merge_intervals(items,duration):
  result=[]
@@ -356,7 +369,7 @@ def normalize_url(url):
 
 def ass_time(n):
  cs=round(max(n,0)*100);return f'{cs//360000}:{cs//6000%60:02}:{cs//100%60:02}.{cs%100:02}'
-def clean(s):return s.replace('\\','/').replace('{','').replace('}','').replace('\n',' ')
+def clean(s):return s.replace('\r',' ').replace('\\','/').replace('{','').replace('}','').replace('\n',' ')
 def captions(segments,start,end,path,credit,options=None):
  lines=['[Script Info]','ScriptType: v4.00+','PlayResX: 720','PlayResY: 1280','WrapStyle: 0','[V4+ Styles]','Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding','Style: Default,Arial,42,&H00FFFFFF,&H000000FF,&H00101010,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,70,70,300,1','Style: Credit,Arial,30,&H40FFFFFF,&H000000FF,&H00101010,&H80000000,0,0,0,0,100,100,0,0,1,1,0,8,50,50,110,1','[Events]','Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text']
  o=validate_render(options or {});align,x,y=mark_position(o)
@@ -368,6 +381,9 @@ def captions(segments,start,end,path,credit,options=None):
   lines.append('Dialogue: 1,0:00:00.00,'+ass_time(end-start)+',Default,,0,0,0,,{\\an5\\pos(360,90)\\fs32}'+r'\N'.join(clean(t) for t in hook_lines(title)))
  if o['band']=='bottom' and o['presentation']=='hook':lines[-1]=lines[-1].replace('360,90','360,1190')
  if o['style']=='box':lines[6]=lines[6].replace(',1,3,1,2,',',3,3,1,2,')
+ if o['cta']:
+  y=310 if o['level']>50 else 940
+  lines.append('Dialogue: 2,'+ass_time(max(0,end-start-4))+','+ass_time(end-start)+r',Default,,0,0,0,,{\an5\pos(360,'+str(y)+r')\fs34\bord4}'+clean(o['cta']))
  subtitle_events(lines,segments,start,end,path,o)
  path.write_text('\n'.join(lines),encoding='utf-8')
 
@@ -392,7 +408,7 @@ def validate_render(o):
  if mode not in ('complete','hook'):raise ValueError('Apresentação inválida')
  hook=' '.join(str(o.get('hook','')).split())
  if len(hook)>80:raise ValueError('Frase: máximo de 80 caracteres')
- return {**extras(o),'presentation':mode,'hook':hook,'position':position,'mark_size':size,'opacity':opacity,'margin':margin,'layout':layout,'watermark':mark,'cam':box(o.get('cam',[0,0,.3,.3])),'game':box(o.get('game',[0,0,1,1]))}
+ return {**extras(o),'cta':' '.join(str(o.get('cta','')).split())[:65],'presentation':mode,'hook':hook,'position':position,'mark_size':size,'opacity':opacity,'margin':margin,'layout':layout,'watermark':mark,'cam':box(o.get('cam',[0,0,.3,.3])),'game':box(o.get('game',[0,0,1,1]))}
 
 def layout_graph(o):
  def crop(box):
@@ -463,7 +479,23 @@ def preview_frame(src,t):
   raise RuntimeError('Não foi possível extrair uma imagem desse arquivo. Clique em Baixar / preparar prévia; se persistir, confira Fila e atividade.')
  return result.stdout
 
-def make_post(cid,network,topic='',variant=0):
+# O tamanho e a data fazem parte da chave para invalidar uma gravação substituída.
+import functools
+_decode_preview=preview_frame
+@functools.lru_cache(maxsize=8)
+def _cached_preview(path,t,fingerprint):
+ return _decode_preview(path,t)
+
+def preview_frame(src,t):
+ path=Path(src).resolve()
+ try:
+  meta=path.stat()
+ except OSError:
+  return _decode_preview(src,t)
+ return _cached_preview(path,t,(meta.st_size,meta.st_mtime_ns,meta.st_ctime_ns,meta.st_ino))
+
+
+def make_post(cid,network,topic='',variant=0,persist=True):
  if network not in ('TikTok','Instagram','YouTube'):raise ValueError('Rede inválida')
  with db() as c:
   clip=c.execute('SELECT * FROM clips WHERE id=?',(cid,)).fetchone()
@@ -501,6 +533,7 @@ def make_post(cid,network,topic='',variant=0):
  else:description=f'{title}\n\nTrecho de {name}: '+shorten(text,260)+'\n\n'+cta
  body=f'{description}\n\n{attribution}\n\n{hashtags}'
  result={'hook':hook,'description':description,'credit':attribution,'network':network,'title':title,'caption':body,'hashtags':hashtags,'note':'Sugestão local baseada na fala deste corte; revise contexto e hashtags. Não consulta tendências em tempo real.','variant':v}
+ if not persist:return result
  atomic_json(directory/('sugestao-'+network.lower()+'.json'),result)
  (directory/('postagem-'+network.lower()+'.txt')).write_text(body,encoding='utf-8');return result
 
@@ -906,9 +939,7 @@ def worker():
      import updater
      result=updater.check(ROOT)
      if result.get('ready'):
-      updater.apply(ROOT)
-      log('Coordenador','Atualização aplicada entre trabalhos. Reiniciando.')
-      os.execv(sys.executable,[sys.executable,str(ROOT/'app.py'),'--no-browser'])
+      guarded_update(updater)
     except Exception as e:log('Coordenador','Atualização adiada: '+str(e))
    if not cfg['paused']:
     local_files()
@@ -933,71 +964,1080 @@ REDIRECT='http://127.0.0.1:8765/oauth/google'
 def google_client():
  try:return json.loads((DATA/'google-desktop.json').read_text(encoding='utf-8'))['installed']
  except (OSError,KeyError,ValueError):raise ValueError('Salve o JSON OAuth de cliente para computador em dados/google-desktop.json.')
+# Automation control and account-independent limits. No tokens in this configuration.
+def automation_config():
+ return {'mode':'manual','daily':5,'interval':30,'reserve':2,**config().get('automation',{})}
+
+def automation_save(b):
+ mode=b['mode'];daily=int(b['daily']);interval=int(b['interval']);reserve=int(b.get('reserve',2))
+ if mode not in ('manual','semi','auto') or not 1<=daily<=100 or not 15<=interval<=1440 or not 1<=reserve<=200:
+  raise ValueError('Confira o modo, limite diário (1–100), intervalo (15–1440 min) e reserva (1–200 GB).')
+ with CONFIG_LOCK:
+  cfg=config();cfg['automation']=dict(mode=mode,daily=daily,interval=interval,reserve=reserve)
+  atomic_json(CFG,cfg)
+ return {'message':'Preferências salvas. A publicação continua exigindo aprovação.'}
+
+def production_today():
+ with db() as c:return c.execute("SELECT COUNT(*) FROM clips WHERE created_at>=datetime('now','-3 hours','start of day','+3 hours')").fetchone()[0]
+
+def auto_room():
+ if config()['paused'] or shutil.disk_usage(ROOT).free<automation_config()['reserve']*1024**3:return 0
+ with db() as c:pending=c.execute("SELECT id FROM jobs WHERE status IN ('fila','baixando','preparando','transcrevendo','editando','pausado')").fetchall()
+ free=automation_config()['daily']-production_today()
+ for j, in pending:
+  try:free-=int(json.loads((DATA/str(j)/'request.json').read_text(encoding='utf8'))['count'])
+  except (OSError,KeyError,ValueError):free-=1
+ return max(0,free)
+
+def bulk_approval(ids):
+ ids=set(map(int,ids))
+ if not 1<=len(ids)<=100:raise ValueError('Selecione de 1 a 100 cortes.')
+ with db() as c:
+  c.execute('BEGIN IMMEDIATE')
+  for cid in ids:
+   if c.execute("UPDATE clips SET status='aprovado' WHERE id=? AND status IN ('revisao','aprovado')",(cid,)).rowcount!=1:
+    raise ValueError('Seleção indisponível. Restaure os cortes rejeitados antes de aprovar.')
+ return {'message':f'{len(ids)} corte(s) aprovado(s). Escolha os destinos.'}
+
+def pro_state():
+ return dict(automation=automation_config(),today=production_today(),accounts=social_accounts(),distribution=distribution_state(),growth=growth_state(),radar=radar_state())
+
+PRO_LOCKS=[threading.Lock() for i in range(3)]
+AUTO_PRODUCTION=threading.Lock()
+def background_task(i,name,tick,interval):
+ while not STOP.is_set():
+  try:
+   with PRO_LOCKS[i]:
+    if i==0:tick()
+    elif automation_config()['mode']!='manual':
+     with AUTO_PRODUCTION:tick()
+  except Exception as e:
+   log(name,'Sincronização adiada ('+type(e).__name__+'). Confira conexões e configurações.')
+  STOP.wait(interval)
+
+def start_automation():
+ for i,(label,task,period) in enumerate([('Calendário',distribution_tick,15),('Crescimento',growth_tick,60),('Radar',radar_tick,60)]):
+  threading.Thread(target=background_task,args=(i,label,task,period),daemon=True).start()
+
+def guarded_update(updater):
+ import contextlib
+ with contextlib.ExitStack() as stack:
+  for lock in PRO_LOCKS:stack.enter_context(lock)
+  stack.enter_context(CONFIG_LOCK)
+  updater.apply(ROOT)
+  log('Coordenador','Atualização aplicada entre trabalhos. Reiniciando.')
+  os.execv(sys.executable,[sys.executable,str(ROOT/'app.py'),'--no-browser'])
+
+
+# Transport for approved clips. Never return tokens, raw response bodies or upload URLs.
+import datetime as _dt
+_SOC_LOCK=threading.RLock()
+_YT='https://www.googleapis.com/youtube/v3/'
+_TT='https://open.tiktokapis.com/v2/'
+_FB='https://graph.facebook.com/v27.0/'
+_IG='https://graph.instagram.com/v27.0/'
+class SocialRetry(ValueError):pass
+class _Denied(ValueError):pass
+
+def _vault(data,encrypt):
+ import ctypes as ct
+ from ctypes import wintypes as wt
+ class Blob(ct.Structure):
+  _fields_=[('size',wt.DWORD),('ptr',ct.c_void_p)]
+ buf=ct.create_string_buffer(data)
+ source=Blob(len(data),ct.addressof(buf));out=Blob()
+ fn=ct.windll.crypt32.CryptProtectData if encrypt else ct.windll.crypt32.CryptUnprotectData
+ if not fn(ct.byref(source),None,None,None,None,1,ct.byref(out)):raise ValueError('Falha ao acessar a proteção de credenciais do Windows.')
+ try:return ct.string_at(out.ptr,out.size)
+ finally:ct.windll.kernel32.LocalFree(ct.c_void_p(out.ptr))
+
+def _profiles():
+ with _SOC_LOCK:
+  if 'accounts' not in OAUTH:
+   path=DATA/'social.dpapi'
+   if os.name=='nt' and path.is_file():
+    try:OAUTH['accounts']=json.loads(_vault(path.read_bytes(),False))
+    except Exception:raise ValueError('Credenciais protegidas inacessíveis. Abra com o usuário do Windows que conectou as contas.') from None
+   else:OAUTH['accounts']={}
+  return OAUTH['accounts']
+
+def _save_social():
+ if os.name=='nt':
+  dst=DATA/'social.dpapi';stage=dst.with_suffix('.tmp')
+  stage.write_bytes(_vault(json.dumps(_profiles()).encode(),True));stage.replace(dst)
+
+def social_logout():
+ with _SOC_LOCK:
+  for key in list(_profiles()):
+   if key.startswith('youtube:'):del _profiles()[key]
+  OAUTH.pop('pending',None);_save_social()
+
+def social_accounts():
+ with _SOC_LOCK:
+  items=[]
+  for aid,entry in _profiles().items():
+   row={k:entry[k] for k in ('id','name','network','status','permissions','last_sync','can_upload','avatar') if k in entry}
+   if entry.get('env'):
+    token=os.getenv(entry['env'],'')
+    if not token or entry.get('digest')!=hashlib.sha256(token.encode()).hexdigest():row['status']='renovar'
+   elif entry.get('expires',0)<=time.time() and not entry.get('refresh'):row['status']='renovar'
+   items.append(row)
+  return items
+
+def _social_http(method,url,token='',safe=False,**kwargs):
+ import requests
+ headers=kwargs.pop('headers',{})
+ if token:headers.setdefault('Authorization','Bearer '+token)
+ try:r=requests.request(method,url,headers=headers,timeout=(10,180 if method=='PUT' or 'rupload.' in url else 30),allow_redirects=False,**kwargs)
+ except requests.RequestException:raise (SocialRetry if safe else ValueError)('Sem resposta da rede. Confira o destino antes de repetir.') from None
+ if r.status_code==401:raise _Denied('Autorização expirada. Reconecte a conta.')
+ if not 200<=r.status_code<300:
+  cls=SocialRetry if safe and (r.status_code==429 or r.status_code>=500) else ValueError
+  raise cls('A plataforma recusou o pedido (HTTP '+str(r.status_code)+'). Verifique permissões, formatos e cotas.')
+ return r
+
+def _social_json(*args,**kwargs):
+ try:result=_social_http(*args,**kwargs).json()
+ except (SocialRetry,_Denied):raise
+ except ValueError as e:
+  if type(e) is ValueError:raise
+  raise ValueError('Resposta inválida da rede social.') from None
+ if not isinstance(result,dict) or result.get('error',{}).get('code','ok')!='ok':raise ValueError('A rede recusou a operação. Confira a autorização e a cota.')
+ return result
+
+def _connect(network,uid,name,permission,avatar='',**private):
+ if not re.fullmatch('[a-zA-Z0-9_-]{1,180}',str(uid)):raise ValueError('ID de conta inválido')
+ aid=network+':'+str(uid)
+ with _SOC_LOCK:
+  _profiles()[aid]=dict(id=aid,network=network,uid=str(uid),name=str(name)[:100],permissions=permission,status='conectada',avatar=avatar if str(avatar).startswith('https://') else '',can_upload=network!='instagram' or private.get('graph')==_FB,last_sync=int(time.time()),**private)
+  _save_social()
+ return aid
+
 def auth_start():
  client=google_client();state=secrets.token_urlsafe(32);verifier=secrets.token_urlsafe(64)
  OAUTH['pending']=(state,verifier,time.monotonic()+300)
  challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
- return {'url':'https://accounts.google.com/o/oauth2/v2/auth?'+urllib.parse.urlencode(dict(client_id=client['client_id'],redirect_uri=REDIRECT,response_type='code',scope='https://www.googleapis.com/auth/youtube.upload',state=state,code_challenge=challenge,code_challenge_method='S256',prompt='select_account'))}
+ scopes=' '.join('https://www.googleapis.com/auth/youtube.'+x for x in ['upload','readonly'])
+ return {'url':'https://accounts.google.com/o/oauth2/v2/auth?'+urllib.parse.urlencode(dict(client_id=client['client_id'],redirect_uri=REDIRECT,response_type='code',scope=scopes,state=state,code_challenge=challenge,code_challenge_method='S256',prompt='consent select_account',access_type='offline'))}
+
+def _google_token(**form):
+ c=google_client()
+ return _social_json('POST','https://oauth2.googleapis.com/token',safe=True,data=dict(client_id=c['client_id'],client_secret=c.get('client_secret',''),**form))
+
 def auth_finish(query):
- pending=OAUTH.get('pending')
- if not pending or pending[2]<time.monotonic() or not secrets.compare_digest(query.get('state',[''])[0],pending[0]):raise ValueError()
- OAUTH.pop('pending');c=google_client()
- form=dict(client_id=c['client_id'],client_secret=c.get('client_secret',''),redirect_uri=REDIRECT,grant_type='authorization_code',code=query['code'][0],code_verifier=pending[1])
- with urllib.request.urlopen('https://oauth2.googleapis.com/token',urllib.parse.urlencode(form).encode(),timeout=20) as r:data=json.load(r)
- OAUTH['youtube']=(data['access_token'],time.monotonic()+int(data['expires_in'])-30)
+ with _SOC_LOCK:
+  pending=OAUTH.get('pending')
+  if not pending or pending[2]<time.monotonic() or not secrets.compare_digest(query.get('state',[''])[0],pending[0]):raise ValueError()
+  OAUTH.pop('pending')
+ data=_google_token(redirect_uri=REDIRECT,grant_type='authorization_code',code=query['code'][0],code_verifier=pending[1])
+ token=data['access_token']
+ channel=_social_json('GET',_YT+'channels',token,params=dict(mine='true',part='snippet'))['items'][0]
+ sn=channel['snippet']
+ return _connect('youtube',channel['id'],sn['title'],' '.join(s.split('/')[-1] for s in data.get('scope','').split()) or 'Canal identificado',sn.get('thumbnails',{}).get('default',{}).get('url',''),access=token,refresh=data.get('refresh_token'),expires=time.time()+int(data['expires_in'])-60)
+
+def _credential(aid):
+ with _SOC_LOCK:
+  a=_profiles().get(aid)
+  if not a or a['status']!='conectada':raise ValueError('Reconecte esta conta em Contas conectadas.')
+  a=dict(a)
+ if a.get('env'):
+  token=os.getenv(a['env'],'')
+  if not token or a['digest']!=hashlib.sha256(token.encode()).hexdigest():raise ValueError('Sincronize os tokens locais para confirmar a conta de destino.')
+  return a,token
+ if a['expires']<=time.time():
+  if not a.get('refresh'):raise _Denied('Reconecte o canal no Google.')
+  try:data=_google_token(grant_type='refresh_token',refresh_token=a['refresh'])
+  except SocialRetry:raise
+  except ValueError:raise _Denied('Reconecte o canal no Google.') from None
+  with _SOC_LOCK:
+   if _profiles().get(aid)!=a:raise SocialRetry('A conexão mudou. Aguarde uma nova tentativa.')
+   a.update(access=data['access_token'],expires=time.time()+int(data['expires_in'])-60)
+   _profiles()[aid]=a;_save_social()
+ return a,a['access']
+
+def _discover(env,token):
+ private=dict(env=env,digest=hashlib.sha256(token.encode()).hexdigest())
+ if env.startswith('CORTES_TIKTOK'):
+  u=_social_json('GET',_TT+'user/info/',token,params={'fields':'open_id,display_name,avatar_url'})['data']['user']
+  _connect('tiktok',u['open_id'],u['display_name'],'Perfil lido · requer video.upload e video.list',u.get('avatar_url'),**private)
+ elif env.startswith('CORTES_IG'):
+  u=_social_json('GET',_IG+'me',token,params={'fields':'user_id,username,profile_picture_url'})
+  _connect('instagram',u['user_id'],u['username'],'Perfil lido · requer publicação e MP4 HTTPS',u.get('profile_picture_url'),graph=_IG,**private)
+ else:
+  u=_social_json('GET',_FB+'me',token,params={'fields':'id,name,category,picture'})
+  if not u.get('category'):raise ValueError('Use o token de uma Página.')
+  _connect('facebook',u['id'],u['name'],'Página lida · requer pages_manage_posts',u.get('picture',{}).get('data',{}).get('url',''),graph=_FB,**private)
+  try:ig=_social_json('GET',_FB+'me',token,params={'fields':'instagram_business_account{id,username,profile_picture_url}'}).get('instagram_business_account')
+  except ValueError:return
+  if ig:_connect('instagram',ig['id'],ig['username'],'Perfil lido · requer instagram_content_publish',ig.get('profile_picture_url'),graph=_FB,**private)
+
+def social_action(body):
+ cmd=body['cmd']
+ if cmd=='auth':return auth_start()
+ if cmd=='disconnect':
+  with _SOC_LOCK:
+   _profiles().pop(body['id'],None);_save_social()
+  return {'message':'Conexão local removida. Para revogar o acesso, use a própria rede.'}
+ if cmd!='sync':raise ValueError('Comando inválido.')
+ count=0;errors=[]
+ for key in sorted(os.environ):
+  if not re.fullmatch(r'CORTES_(?:IG|FB|TIKTOK)_TOKEN(?:_(?:[2-9]|1[0-9]|20))?',key) or not os.getenv(key):continue
+  try:_discover(key,os.environ[key]);count+=1
+  except Exception:
+   errors.append(key)
+   with _SOC_LOCK:
+    for a in _profiles().values():
+     if a.get('env')==key:a['status']='renovar'
+    _save_social()
+ return {'message':(f'{count} credencial(is) validada(s).' if count or errors else 'Configure CORTES_IG_TOKEN, CORTES_FB_TOKEN ou CORTES_TIKTOK_TOKEN no Windows e reinicie.')+(' Confira '+', '.join(errors) if errors else '')}
+
+def _social_wrap(fn):
+ @functools.wraps(fn)
+ def wrapper(account_id,*args,**kwargs):
+  try:
+   a,token=_credential(account_id)
+   result=fn(a,token,*args,**kwargs)
+  except _Denied:
+   with _SOC_LOCK:
+    if account_id in _profiles():_profiles()[account_id]['status']='renovar';_save_social()
+   raise
+  except ValueError:raise
+  except Exception:raise ValueError('Não foi possível confirmar a resposta da plataforma. Confira o perfil antes de repetir.') from None
+  with _SOC_LOCK:
+   if account_id in _profiles():_profiles()[account_id]['last_sync']=int(time.time())
+  return result
+ return wrapper
+
+def _session_url(url,*domains):
+ p=urllib.parse.urlsplit(url)
+ if p.scheme!='https' or p.username is not None or p.port not in (443,None) or not any(p.hostname==x or (p.hostname or '').endswith('.'+x) for x in domains):raise ValueError('Host de upload inesperado.')
+ return url
+
+@_social_wrap
+def social_publish(a,token,clip_id,caption,when_epoch,options):
+ clip,p=clip_path(clip_id)
+ if clip['status']!='aprovado':raise ValueError('Aprove o corte antes de enviar.')
+ size=p.stat().st_size;net=a['network'];public=options.get('public') is True
+ if not size or p.suffix.lower()!='.mp4':raise ValueError('MP4 inválido.')
+ if not public and net in ('instagram','facebook'):raise ValueError('Confirme a publicação pública.')
+ if when_epoch>time.time()+60 and not (net=='youtube' and public):raise ValueError('Aguarde o horário programado.')
+ title=str(options.get('title') or clip['title'] or 'Corte').replace('<','').replace('>','')[:100]
+ if net=='youtube':
+  status={'privacyStatus':'public' if public else 'private'}
+  if public and when_epoch>time.time()+60:status=dict(privacyStatus='private',publishAt=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime(when_epoch)))
+  r=_social_http('POST','https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',token,safe=True,json=dict(snippet=dict(title=title,description=caption.replace('<','').replace('>','')[:4500]),status=status),headers={'X-Upload-Content-Length':str(size),'X-Upload-Content-Type':'video/mp4'})
+  url=_session_url(r.headers['Location'],'googleapis.com')
+  with p.open('rb') as f:data=_social_json('PUT',url,token,data=f,headers={'Content-Type':'video/mp4'})
+  vid=data['id'];native=data.get('status',{}).get('publishAt')
+  return dict(remote_id=vid,status='nativo' if native else ('processando' if public else 'enviado'),url='https://youtu.be/'+vid)
+ if net=='tiktok':
+  chunk=min(size,10*1024*1024);count=size//chunk
+  r=_social_json('POST',_TT+'post/publish/inbox/video/init/',token,json={'source_info':dict(source='FILE_UPLOAD',video_size=size,chunk_size=chunk,total_chunk_count=count)})['data']
+  url=_session_url(r['upload_url'],'tiktokapis.com','tiktok.com')
+  with p.open('rb') as f:
+   for i in range(count):
+    start=f.tell();buf=f.read(chunk if i<count-1 else size-start)
+    _social_http('PUT',url,data=buf,headers={'Content-Type':'video/mp4','Content-Range':f'bytes {start}-{start+len(buf)-1}/{size}'})
+  return dict(status='enviado',remote_id=r['publish_id'])
+ base=a['graph']+a['uid']
+ def upload(url):
+  with p.open('rb') as f:
+   r=_social_json('POST',_session_url(url,'rupload.facebook.com'),headers={'Authorization':'OAuth '+token,'offset':'0','file_size':str(size),'Content-Type':'application/octet-stream'},data=f)
+   if r.get('success') is not True:raise ValueError('Envio não confirmado pela Meta.')
+ if net=='facebook':
+  url=base+'/video_reels'
+  r=_social_json('POST',url,token,data=dict(upload_phase='start'));vid=r['video_id'];upload(r['upload_url'])
+  r=_social_json('POST',url,token,data=dict(upload_phase='finish',video_id=vid,video_state='PUBLISHED',description=caption[:2200],title=title))
+  if not r.get('success'):raise ValueError('Publicação não confirmada pela Página.')
+  return dict(status='processando',remote_id=vid)
+ if net!='instagram':raise ValueError('Rede inválida.')
+ info=dict(media_type='REELS',caption=caption[:2200])
+ if a['can_upload']:info.update(upload_type='resumable')
+ else:
+  url=urllib.parse.urlsplit(options.get('video_url',''))
+  if url.scheme!='https' or not url.hostname or url.username:raise ValueError('Informe o MP4 aprovado em HTTPS público.')
+  info.update(video_url=url.geturl())
+ container=_social_json('POST',base+'/media',token,json=info);cid=container['id']
+ if a['can_upload']:upload(container.get('uri','https://rupload.facebook.com/ig-api-upload/v27.0/'+cid))
+ for i in range(5):
+  if i:time.sleep(60)
+  state=_social_json('GET',a['graph']+cid,token,params={'fields':'status_code'})['status_code']
+  if state=='FINISHED':break
+  if state in ('ERROR','EXPIRED'):raise ValueError('Instagram não processou o MP4.')
+ else:raise ValueError('Processamento pendente após 4 minutos. Publicação não solicitada.')
+ vid=_social_json('POST',base+'/media_publish',token,json={'creation_id':cid})['id']
+ return dict(status='publicado',remote_id=vid)
+
+@_social_wrap
+def social_metrics(a,token,remote_id):
+ net=a['network'];vid=str(remote_id);m={}
+ def get(url,**params):return _social_json('GET',url,token,safe=True,params=params)
+ def optional(url,**params):
+  try:return get(url,**params)
+  except ValueError:return {}
+ def counts(obj,**fields):
+  for k,v in fields.items():
+   if str(obj.get(v)).isdigit():m[k]=int(obj[v])
+ def published(t):
+  if t:m['published_at']=int(_dt.datetime.fromisoformat(t).timestamp())
+ if net=='youtube':
+  item=get(_YT+'videos',id=vid,part='snippet,status,statistics')['items'][0]
+  if item['snippet']['channelId']!=a['uid']:raise ValueError('Canal divergente')
+  st=item['status']
+  if st['privacyStatus']!='public' or st['uploadStatus']!='processed':return dict(status='processando')
+  published(item['snippet']['publishedAt']);m['status']='publicado'
+  counts(item['statistics'],views='viewCount',likes='likeCount',comments='commentCount')
+  comments=optional(_YT+'commentThreads',videoId=vid,part='snippet',order='time',textFormat='plainText',maxResults=100)
+  if 'items' in comments:
+   rows=[row['snippet']['topLevelComment']['snippet'] for row in comments['items']]
+   m['comment_list']=[dict(author=row.get('authorChannelId',{}).get('value'),text=row.get('textDisplay','')) for row in rows if row.get('authorChannelId',{}).get('value')!=a['uid']]
+ elif net=='tiktok':
+  r=_social_json('POST',_TT+'post/publish/status/fetch/',token,json={'publish_id':vid})['data']
+  ids=r.get('publicaly_available_post_id') or r.get('publicly_available_post_id') or []
+  if r['status']=='FAILED':raise ValueError('TikTok recusou o arquivo.')
+  if r['status']!='PUBLISH_COMPLETE' or not ids:return dict(status='enviado')
+  m['status']='publicado'
+  try:item=_social_json('POST',_TT+'video/query/',token,params={'fields':'id,create_time,view_count,like_count,comment_count,share_count'},json={'filters':{'video_ids':[str(ids[0])]}})['data']['videos'][0]
+  except (ValueError,KeyError,IndexError):return m
+  m['published_at']=int(item['create_time'])
+  counts(item,views='view_count',likes='like_count',comments='comment_count',shares='share_count')
+ else:
+  if not vid.isdigit():raise ValueError('ID de mídia inválido.')
+  base=a['graph']+vid
+  if net=='instagram':
+   info=get(base,fields='timestamp,like_count,comments_count')
+   published(info.get('timestamp'));m['status']='publicado'
+   counts(info,likes='like_count',comments='comments_count')
+   for insight in optional(base+'/insights',metric='views,reach,shares,ig_reels_avg_watch_time').get('data',[]):
+    v=insight.get('values',[{}])[0].get('value')
+    if type(v) in (int,float):
+     if insight['name']=='ig_reels_avg_watch_time':m['average_watch_seconds']=v/1000
+     elif insight['name'] in ('views','reach','shares'):m[insight['name']]=v
+   comments=optional(base+'/comments',fields='from,text',limit=100)
+  else:
+   info=get(base,fields='status,created_time')
+   if info['status'].get('publishing_phase',{}).get('status')!='complete':return dict(status='processando')
+   m['status']='publicado';published(info.get('created_time'))
+   extra=optional(base,fields='views,likes.limit(0).summary(true),comments.limit(0).summary(true)')
+   counts(extra,views='views')
+   for k in ('likes','comments'):counts(extra.get(k,{}).get('summary',{}),**{k:'total_count'})
+   comments=optional(base+'/comments',fields='from,message',limit=100)
+  if 'data' in comments:m['comment_list']=[dict(author=row.get('from',{}).get('id'),text=row.get('text') or row.get('message','')) for row in comments['data'] if row.get('from',{}).get('id')!=a['uid']]
+ return m
 
 def send_reviewed(body):
  clip,p=clip_path(body['id'])
  if clip['status']!='aprovado' or body.get('confirmed') is not True:raise ValueError('Aprove o corte e confirme o destino antes de enviar.')
- try:import requests
- except ImportError:raise ValueError('Execute INSTALAR.bat para completar as dependências de publicação.')
- network=body['network'];size=p.stat().st_size
- def require(key):
-  v=os.getenv(key)
-  if not v:raise ValueError('Configure '+key+' localmente com as credenciais do aplicativo autorizado.')
-  return v
- def check(r):
-  if not 200<=r.status_code<300:raise ValueError('A plataforma recusou a operação (HTTP '+str(r.status_code)+'). Confira conta e permissões antes de repetir.')
-  return r
- def post(url,token,data,extra=None):
-  return check(requests.post(url,json=data,headers={'Authorization':'Bearer '+token,**(extra or {})},timeout=35,allow_redirects=False))
+ raise ValueError('Use a Central de distribuição para confirmar a conta e evitar envios duplicados.')
+
+
+# Distribution dates are UNIX seconds. The fixed BRT offset works without
+# installing tzdata on Windows. Revisit if Brazil reinstates daylight saving.
+import datetime as _dt
+_BRT=_dt.timezone(_dt.timedelta(hours=-3))
+_DIST_SOURCE='https://buffer.com/resources/best-time-to-post-social-media/'
+_DIST_SLOTS={
+ 'instagram':('Instagram',[18,9],'Dias úteis • referência geral do Instagram.'),
+ 'facebook':('Instagram',[8,9,10,11,12],'Dias úteis • referência geral do Facebook.'),
+ 'youtube':('YouTube',[16,17,18,19],'Shorts • sexta e sábado.'),
+ 'tiktok':('TikTok',[18,19,20,21,22,23],'Teste também manhãs no fim de semana. O envio cria rascunho.')}
+def distribution_init():
+ with db() as c:
+  c.executescript("""
+   CREATE TABLE IF NOT EXISTS publications(
+    id INTEGER PRIMARY KEY,clip_id INTEGER NOT NULL,account_id TEXT NOT NULL,network TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'agendado',caption TEXT DEFAULT '',title TEXT DEFAULT '',
+    scheduled INTEGER NOT NULL,remote_id TEXT DEFAULT '',url TEXT DEFAULT '',error TEXT DEFAULT '',
+    created INTEGER,published INTEGER,options TEXT DEFAULT '{}',gap INTEGER DEFAULT 60,daily INTEGER DEFAULT 5,
+    attempts INTEGER DEFAULT 0,next_try INTEGER DEFAULT 0,sent_at INTEGER);
+   CREATE UNIQUE INDEX IF NOT EXISTS pub_once ON publications(account_id,clip_id) WHERE status!='cancelado';
+   CREATE INDEX IF NOT EXISTS pub_due ON publications(status,scheduled);
+   CREATE INDEX IF NOT EXISTS pub_slots ON publications(account_id,scheduled);
+  """)
+  if 'sent_at' not in {r[1] for r in c.execute('PRAGMA table_info(publications)')}:c.execute('ALTER TABLE publications ADD COLUMN sent_at INTEGER')
+  c.execute("UPDATE publications SET status='conferir',error='Envio interrompido. Confira o perfil antes de qualquer outro envio.' WHERE status='enviando'")
+
+def _dist_read_research():
+ try:return json.loads((DATA/'referencia-horarios.json').read_text(encoding='utf8'))
+ except (OSError,ValueError):return {}
+
+def _dist_research():
+ # Detect new editions without delegating automatic decisions to web content.
+ now=int(time.time());record=_dist_read_research()
+ if record.get('next',0)>now:return
  try:
-  if network=='YouTube':
-   token,expiry=OAUTH.get('youtube',('',0))
-   if expiry<=time.monotonic():raise ValueError('Conecte o YouTube em Configurações antes de enviar.')
-   r=post('https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',token,{'snippet':{'title':body['title'][:100],'description':body['caption'][:4500]},'status':{'privacyStatus':'private'}},{'X-Upload-Content-Length':str(size),'X-Upload-Content-Type':'video/mp4'})
-   url=r.headers['Location'];u=urllib.parse.urlparse(url)
-   if u.scheme!='https' or not (u.hostname or '').endswith('.googleapis.com'):raise ValueError('Destino de envio inesperado.')
-   with p.open('rb') as f:check(requests.put(url,data=f,headers={'Content-Type':'video/mp4'},timeout=180,allow_redirects=False))
-   return {'message':'Vídeo enviado como privado ao YouTube. Confira no Studio.'}
-  if network=='TikTok':
-   token=require('CORTES_TIKTOK_TOKEN');chunk=min(size,10*1024*1024);count=size//chunk
-   response=post('https://open.tiktokapis.com/v2/post/publish/inbox/video/init/',token,{'source_info':dict(source='FILE_UPLOAD',video_size=size,chunk_size=chunk,total_chunk_count=count)}).json()
-   url=response['data']['upload_url']
-   if not url.startswith('https://'):raise ValueError('Destino inválido')
-   with p.open('rb') as f:
-    for i in range(count):
-     a=f.tell();buf=f.read(chunk if i<count-1 else size-a)
-     check(requests.put(url,data=buf,headers={'Content-Type':'video/mp4','Content-Range':f'bytes {a}-{a+len(buf)-1}/{size}'},timeout=120,allow_redirects=False))
-   return {'message':'Envio concluído. Confira a caixa de entrada do TikTok para finalizar a postagem.'}
-  if network=='Instagram':
-   token=require('CORTES_IG_TOKEN');uid=require('CORTES_IG_USER_ID');url=body.get('video_url','')
-   if not uid.isdigit() or not url.startswith('https://'):raise ValueError('Informe a URL HTTPS pública do MP4 aprovado e o ID da conta profissional.')
-   base='https://graph.instagram.com/v23.0/'+uid
-   container=post(base+'/media',token,dict(media_type='REELS',video_url=url,caption=body['caption'][:2200])).json()['id']
-   for _ in range(15):
-    time.sleep(4)
-    state=check(requests.get('https://graph.instagram.com/v23.0/'+container,params={'fields':'status_code'},headers={'Authorization':'Bearer '+token},timeout=15,allow_redirects=False)).json()['status_code']
-    if state=='FINISHED':break
-    if state in ('ERROR','EXPIRED'):raise ValueError('Instagram não processou o arquivo informado.')
-   else:raise ValueError('Processamento ainda pendente. Nenhum pedido de publicação enviado.')
-   post(base+'/media_publish',token,dict(creation_id=container)).json()['id']
-   return {'message':'Publicação aceita pelo Instagram.'}
-  raise ValueError('Destino inválido')
- except (requests.RequestException,KeyError):raise ValueError('Resposta incompleta da plataforma. Verifique a conta antes de tentar novamente.')
+  import requests
+  with requests.get(_DIST_SOURCE,timeout=(3,5),stream=True,allow_redirects=False) as page:
+   if page.status_code!=200:raise ValueError()
+   body=page.raw.read(800000,decode_content=True).decode('utf8','ignore')
+   dates=re.findall(r'"date(?:Published|Modified)"\s*:\s*"(\d{4}-\d{2}-\d{2})',body)
+   dates+=re.findall(r'property="article:(?:published|modified)_time" content="(\d{4}-\d{2}-\d{2})',body)
+   if not dates:raise ValueError()
+   record=dict(checked=now,next=now+604800,note='Há uma edição mais recente para revisar.' if max(dates)>'2026-03-25' else 'Referência consultada.')
+ except Exception:record.update(next=now+86400,note='Consulta indisponível. Usando a edição local.')
+ atomic_json(DATA/'referencia-horarios.json',record)
+
+def _dist_strategy(key,network):
+ _,hours,note=_DIST_SLOTS[network]
+ own=best_hours(key) if key else []
+ return dict(network=network,account_id=key,hours=own or hours,source='Histórico da conta' if own else _DIST_SOURCE,
+  date=_dt.datetime.now(_BRT).date().isoformat() if own else '2026-03-25',confidence='moderada' if own else 'baixa',
+  note='Visualizações em idades semelhantes. Brasília.' if own else note+' Estudo global, horário de Brasília. '+_dist_read_research().get('note',''))
+
+def distribution_state():
+ with db() as c:
+  rows=[dict(r) for r in c.execute("""SELECT id,clip_id,account_id,network,status,caption,title,scheduled,remote_id,url,error,
+   created,published,gap,daily,attempts FROM publications ORDER BY status IN ('agendado','enviando','falhou','conferir') DESC,scheduled DESC LIMIT 1500""")]
+ accounts=[_dist_strategy(str(a['id']),a['network']) for a in social_accounts() if a['network'] in _DIST_SLOTS]
+ return dict(publications=rows,strategy=[_dist_strategy('',k) for k in _DIST_SLOTS]+accounts)
+
+def _dist_limits(network,body):
+ gap=int(body.get('gap',60));daily=int(body.get('daily',5))
+ if not 15<=gap<=1440 or not 1<=daily<=30:raise ValueError('Use intervalos de 15 a 1440 minutos e 1 a 30 envios por dia.')
+ return gap,min(daily,5) if network=='tiktok' else daily
+
+def _dist_check_slot(occupied,t,gap,daily,network):
+ day=(t-10800)//86400
+ if any(abs(t-old)<60*max(gap,g) for old,g in occupied):return False
+ if sum((old-10800)//86400==day for old,g in occupied)>=daily:return False
+ if network=='tiktok':
+  times=sorted([old for old,g in occupied if abs(old-t)<86400]+[t])
+  if any(b-a<86400 for a,b in zip(times,times[5:])):return False
+ return True
+
+def _dist_occupied(c,key,exclude=-1):
+ return list(c.execute("SELECT scheduled,gap FROM publications WHERE account_id=? AND id!=? AND status NOT IN ('cancelado','falhou') AND scheduled>=?",(key,exclude,int(time.time())-172800)))
+
+def _dist_account(accounts,key):
+ a=accounts.get(key)
+ if not a or a['status']!='conectada' or a['network'] not in _DIST_SLOTS:raise ValueError('Conecte ou renove a conta de destino.')
+ return a
+
+def _dist_clip(c,cid):
+ r=c.execute("SELECT status FROM clips WHERE id=?",(cid,)).fetchone()
+ if not r or r[0]!='aprovado':raise ValueError(f'Aprove o corte {cid} antes de programar.')
+ if not clip_path(cid)[1].is_file():raise ValueError(f'Arquivo do corte {cid} indisponível.')
+
+def _dist_slots(body,key,network,n,occupied):
+ now=int(time.time());mode=body.get('mode','smart')
+ gap,daily=_dist_limits(network,body)
+ if mode=='now':
+  if n!=1 or not _dist_check_slot(occupied,now,gap,daily,network):raise ValueError('Envie um corte por conta agora ou escolha um período respeitando o intervalo mínimo.')
+  return [now]
+ if mode not in ('smart','custom','intensive'):raise ValueError('Modalidade inválida.')
+ days=int(body.get('days',7))
+ if not 1<=days<=365:raise ValueError('Escolha de 1 a 365 dias.')
+ today=_dt.datetime.now(_BRT).date()
+ start=_dt.date.fromisoformat(body.get('start') or today.isoformat())
+ if not today<=start<=today+_dt.timedelta(days=365):raise ValueError('Escolha uma data de início nos próximos 365 dias.')
+ custom=[]
+ if mode=='custom':
+  for raw in str(body.get('hours','')).split(','):
+   if not re.fullmatch(r'([01]?\d|2[0-3]):[0-5]\d',raw.strip()):raise ValueError('Informe horários separados por vírgula, como 12:00, 18:30.')
+   h,m=map(int,raw.strip().split(':'));custom.append(60*h+m)
+  if len(custom)>40:raise ValueError('Máximo de 40 horários por dia.')
+ pref=_dist_strategy(key,network)
+ choices=[]
+ for d in range(days):
+  date=start+_dt.timedelta(days=d)
+  midnight=int(_dt.datetime.combine(date,_dt.time(),tzinfo=_BRT).timestamp())
+  slots=list(custom or [h*60 for h in pref['hours']])
+  if not custom and network=='tiktok' and date.weekday()>=5:slots.extend([540,600])
+  if mode=='intensive':
+   slots+=sorted(set(x+i for x in slots for i in range(gap,60,gap)))
+  if mode=='smart':
+   slots+=sorted(range(480,1380,gap),key=lambda x:min(abs(x-y) for y in slots))
+  penalty=0
+  if mode=='smart' and pref['confidence']=='baixa':
+   if network in ('instagram','facebook') and date.weekday()>4:penalty=1
+   if network=='youtube' and date.weekday() not in (4,5):penalty=1
+  for i,minute in enumerate(dict.fromkeys(slots)):
+   t=midnight+minute*60
+   if t>now+60:choices.append(((i,penalty,d) if mode=='smart' else (d,i,0),t))
+ selected=[]
+ for _,t in sorted(choices):
+  if _dist_check_slot(occupied,t,gap,daily,network):
+   selected.append(t);occupied.append((t,gap))
+   if len(selected)==n:return sorted(selected)
+ raise ValueError(f'Cabem {len(selected)} de {n} envios para {network}. Amplie o período ou ajuste os horários e limites.')
+
+def _dist_plan(c,body,accounts):
+ keys=list(dict.fromkeys(map(str,body.get('accounts',[]))))
+ clips=list(dict.fromkeys(map(int,body.get('clips',[]))))
+ if not 1<=len(keys)<=20 or not 1<=len(clips)<=100:raise ValueError('Selecione de 1 a 100 cortes e de 1 a 20 contas.')
+ if not body.get('split') and len(keys)*len(clips)>120:raise ValueError('Divida em lotes de até 120 publicações.')
+ for cid in clips:_dist_clip(c,cid)
+ items=[];texts={}
+ for idx,key in enumerate(keys):
+  account=_dist_account(accounts,key);network=account['network']
+  ids=clips[idx::len(keys)] if body.get('split') else clips
+  if not ids:continue
+  gap,daily=_dist_limits(network,body)
+  times=_dist_slots(body,key,network,len(ids),_dist_occupied(c,key))
+  for cid,t in zip(ids,times):
+   if c.execute("SELECT 1 FROM publications WHERE clip_id=? AND account_id=? AND status!='cancelado'",(cid,key)).fetchone():raise ValueError(f'Corte {cid} já registrado na conta. Confira o calendário.')
+   label=_DIST_SLOTS[network][0]
+   if (cid,label) not in texts:texts[cid,label]=make_post(cid,label,persist=False)
+   post=texts[cid,label]
+   items.append(dict(clip_id=cid,account_id=key,network=network,scheduled=t,caption=post['caption'],title=post['title'],gap=gap,daily=daily))
+ return dict(items=items,message=f'{len(clips)} cortes · {len(items)} envios. Revise os dados antes de confirmar.')
+
+def distribution_action(body):
+ op=body.get('op');accounts={str(a['id']):a for a in social_accounts()}
+ with db() as c:
+  if op=='plan':return _dist_plan(c,body,accounts)
+  c.execute('BEGIN IMMEDIATE')
+  if op=='cancel':
+   if not c.execute("UPDATE publications SET status='cancelado' WHERE id=? AND status IN ('agendado','falhou')",(int(body['id']),)).rowcount:raise ValueError('Envio já iniciado ou encerrado. Confira a plataforma.')
+   return {'message':'Programação cancelada.'}
+  if body.get('confirmed') is not True:raise ValueError('Confirme explicitamente antes de continuar.')
+  if op=='approve':
+   clips=set(map(int,body.get('clips',[])))
+   if not 1<=len(clips)<=100:raise ValueError('Selecione até 100 cortes.')
+   for cid in clips:
+    if not c.execute("UPDATE clips SET status='aprovado' WHERE id=? AND status IN ('revisao','aprovado')",(cid,)).rowcount:raise ValueError('A lista mudou. Atualize a revisão.')
+   return {'message':f'{len(clips)} cortes aprovados.'}
+  edit=-1
+  if op=='edit':
+   edit=int(body['id'])
+   old=c.execute("SELECT * FROM publications WHERE id=? AND status IN ('agendado','falhou')",(edit,)).fetchone()
+   if not old:raise ValueError('Somente agendamentos locais pendentes podem ser alterados.')
+   items=[dict(old)|{k:body[k] for k in ('scheduled','title','caption','video_url') if k in body}]
+  elif op=='schedule':items=body.get('items',[])
+  else:raise ValueError('Ação de distribuição inválida.')
+  if not 1<=len(items)<=120:raise ValueError('Escolha até 120 envios.')
+  now=int(time.time())
+  for row in items:
+   key=str(row['account_id']);account=_dist_account(accounts,key);network=account['network']
+   if row['network']!=network:raise ValueError('Destino alterado. Gere a prévia novamente.')
+   cid=int(row['clip_id']);_dist_clip(c,cid)
+   t=int(row['scheduled']);gap,daily=_dist_limits(network,row)
+   if not now-300<=t<=now+731*86400:raise ValueError('Horário expirado ou fora do período permitido. Revise a programação.')
+   t=max(t,now)
+   if not _dist_check_slot(_dist_occupied(c,key,edit),t,gap,daily,network):raise ValueError('Limite diário ou intervalo mínimo atingido. Atualize a prévia.')
+   caption=str(row['caption']).strip();title=str(row['title']).strip()
+   if not 1<=len(caption)<=2200 or not 1<=len(title)<=100:raise ValueError('Informe um título de até 100 caracteres e uma legenda de até 2200.')
+   path=clip_path(cid)[1]
+   info=path.stat()
+   options=dict(public=True,title=title,file_check=[info.st_size,info.st_mtime_ns])
+   if network=='instagram' and not account.get('can_upload'):
+    url=str(row.get('video_url') or (json.loads(old['options']).get('video_url','') if edit!=-1 else '')).strip()
+    parsed=urllib.parse.urlsplit(url)
+    if parsed.scheme!='https' or not parsed.hostname or parsed.username or parsed.password or parsed.query or len(url)>2048:raise ValueError('Informe a URL HTTPS pública do MP4 para o Instagram, sem credenciais ou parâmetros.')
+    options['video_url']=url
+   vals=(t,caption,title,json.dumps(options))
+   if edit!=-1:c.execute("UPDATE publications SET scheduled=?,caption=?,title=?,options=?,status='agendado',attempts=0,next_try=0,error='' WHERE id=?",(*vals,edit))
+   else:
+    try:c.execute("INSERT INTO publications(scheduled,caption,title,options,account_id,network,clip_id,gap,daily,created) VALUES(?,?,?,?,?,?,?,?,?,?)",(*vals,key,network,cid,gap,daily,now))
+    except sqlite3.IntegrityError:raise ValueError('Este corte já foi programado para a conta.')
+ return dict(message=f'{len(items)} envio(s) programado(s). Confira o calendário.')
+
+def distribution_tick():
+ now=int(time.time())
+ with db() as c:
+  c.execute('BEGIN IMMEDIATE')
+  c.execute("""UPDATE publications SET status='falhou',error='Horário perdido. Selecione outro horário.'
+   WHERE status='agendado' AND scheduled<?""",(now-900,))
+  r=c.execute("""SELECT p.*,c.status AS approval FROM publications p LEFT JOIN clips c ON p.clip_id=c.id
+   WHERE p.status='agendado' AND next_try<=? AND (scheduled<=? OR (network='youtube' AND scheduled>?))
+   ORDER BY scheduled,id LIMIT 1""",(now,now,now+120)).fetchone()
+  if r:
+   if r['approval']!='aprovado':
+    c.execute("UPDATE publications SET status='cancelado',error='Aprovação retirada.' WHERE id=?",(r['id'],));return
+   if r['scheduled']<=now:
+    # A reopened app must not fire overdue jobs back-to-back.
+    earliest=c.execute("SELECT MAX(sent_at+60*MAX(gap,?)) FROM publications WHERE account_id=? AND sent_at>? AND status!='nativo'",(r['gap'],r['account_id'],now-86400)).fetchone()[0]
+    if earliest and earliest>now:
+     c.execute("UPDATE publications SET next_try=?,error='Aguardando intervalo após o envio anterior.' WHERE id=?",(earliest,r['id']));return
+   c.execute("UPDATE publications SET status='enviando',attempts=attempts+1 WHERE id=?",(r['id'],))
+ if not r:
+  with db() as c:enabled=c.execute("SELECT 1 FROM publications WHERE status!='cancelado' LIMIT 1").fetchone()
+  if enabled:_dist_research()
+  return
+ status='conferir';error='Resultado incerto. Verifique na plataforma para evitar duplicidade.'
+ retry=0;remote='';url=''
+ try:
+  _dist_account({str(a['id']):a for a in social_accounts()},r['account_id'])
+  path=clip_path(r['clip_id'])[1]
+  info=path.stat()
+  if not path.is_file() or json.loads(r['options']).get('file_check')!=[info.st_size,info.st_mtime_ns]:raise ValueError()
+ except Exception:
+  with db() as c:c.execute("UPDATE publications SET status='falhou',error='Confira arquivo e conexão da conta. Reagende o envio.' WHERE id=? AND status='enviando'",(r['id'],))
+  return
+ try:
+  result=social_publish(r['account_id'],r['clip_id'],r['caption'],r['scheduled'],json.loads(r['options']))
+  if result.get('status') in ('publicado','processando','enviado','nativo') and result.get('remote_id'):
+   remote=str(result['remote_id']);url=str(result.get('url') or '');status=result['status'];error=''
+ except SocialRetry:
+  if r['attempts']<2:
+   status='agendado';retry=now+60*(2**r['attempts']);error='Falha temporária antes do envio. Nova tentativa programada.'
+  else:status='falhou';error='Tentativas esgotadas antes do envio. Verifique a conexão.'
+ except Exception:pass
+ with db() as c:
+  c.execute("UPDATE publications SET status=?,remote_id=?,url=?,error=?,next_try=?,published=?,sent_at=? WHERE id=? AND status='enviando'",(status,remote,url,error,retry,int(time.time()) if status=='publicado' else None,now if status not in ('agendado','falhou','nativo') else None,r['id']))
+
+# Performance of Studio publications. No raw comment or public author name stored.
+import statistics as _stats
+_GLOCK=threading.Lock()
+_GDEFAULT={'requests':3,'score':90,'parts':1,'auto':False}
+_GKEYS=('views','likes','comments','shares','reach','average_watch_seconds','retention','followers')
+
+def growth_init():
+ with db() as c:
+  c.executescript("""
+   CREATE TABLE IF NOT EXISTS growth_cfg(id INTEGER PRIMARY KEY,settings TEXT);
+   CREATE TABLE IF NOT EXISTS growth_poll(pid INTEGER PRIMARY KEY,due INTEGER,error TEXT,salt TEXT);
+   CREATE TABLE IF NOT EXISTS growth_people(pid INTEGER,hash TEXT,PRIMARY KEY(pid,hash));
+   CREATE TABLE IF NOT EXISTS growth_samples(pid INTEGER,at INTEGER,views INTEGER,stats TEXT,PRIMARY KEY(pid,at));
+   CREATE TABLE IF NOT EXISTS growth_auto(cid INTEGER PRIMARY KEY,at INTEGER,count INTEGER);
+  """)
+
+def _growth_settings(c):
+ r=c.execute('SELECT settings FROM growth_cfg WHERE id=1').fetchone()
+ return {**_GDEFAULT,**json.loads(r[0])} if r else _GDEFAULT.copy()
+
+def _gnorm(text):
+ return ' '.join(re.findall('[a-z0-9]+',unicodedata.normalize('NFKD',str(text)[:600]).encode('ascii','ignore').decode().lower()))
+
+def growth_request(text):
+ s=re.sub(r'([a-z])\1+',r'\1',_gnorm(text))
+ if re.search(r'\b(nao|nem|nunca|pare|odeio|sem|dispenso|htps?|w|pix|segue|sigam|link|gratis|spam)\b',s):return False
+ return bool(re.search(r'\b(?:(?:part[ei]?|pt|p[ra]t) *(?:[2-9]|[1-9]\d+|dois|tres|iv|quatro|cinco)|(?:proxima|segunda|terceira|outra) parte|(?:posta|post[a]?r|mostra|manda|quero(?: ver)?|cade|solta|tem) (?:[ao] )?(?:resto|final|fim|sequencia|continu[a-z]+|proxim[ao])|(?:o )?q(?:ue)? (?:rolou|aconteceu|acontece|veio) depois|e depois|continuacao|continua(?: ai| pfv| por favor| logo)?$)\b',s))
+
+def _growth_record(p,m,now):
+ vals={k:m.get(k) if type(m.get(k)) in (float,int) and 0<=m[k]<2**60 else None for k in _GKEYS}
+ pub=p['id'];age=now-(p['published'] or p['scheduled'])
+ published=p['status']=='publicado' or m.get('status')=='publicado'
+ with db() as c:
+  if published:
+   t=m.get('published_at') or p['published'] or p['scheduled']
+   if not isinstance(t,(float,int)) or not 0<t<=now:t=now
+   c.execute("UPDATE publications SET status='publicado',published=? WHERE id=? AND status IN ('publicado','processando','enviado','nativo')",(int(t),pub))
+   vals['requests']=None
+   if isinstance(m.get('comment_list'),list):
+    salt=c.execute('SELECT salt FROM growth_poll WHERE pid=?',(pub,)).fetchone()[0]
+    for item in m['comment_list'][:500]:
+     if not isinstance(item,dict) or not item.get('author') or not growth_request(item.get('text','')):continue
+     key=hashlib.sha256((salt+str(item['author'])).encode()).hexdigest()
+     c.execute('INSERT OR IGNORE INTO growth_people VALUES(?,?)',(pub,key))
+    vals['requests']=c.execute('SELECT COUNT(*) FROM growth_people WHERE pid=?',(pub,)).fetchone()[0]
+   c.execute('INSERT OR REPLACE INTO growth_samples VALUES(?,?,?,?)',(pub,now,vals['views'],json.dumps(vals)))
+  interval=(1800 if age<172800 else 10800 if age<604800 else 86400) if published else (300 if age<7200 else 21600)
+  c.execute("UPDATE growth_poll SET error='',due=? WHERE pid=?",(now+interval,pub))
+
+def _growth_hours(c,account=None):
+ # Closest recorded observation between 23 and 25 hours of age for each post.
+ groups=collections.defaultdict(list)
+ q="""SELECT p.account_id,p.published,s.views,ROW_NUMBER() OVER(PARTITION BY p.id ORDER BY abs(s.at-p.published-86400)) AS rn
+ FROM publications p JOIN growth_samples s ON s.pid=p.id
+ WHERE p.status='publicado' AND s.views IS NOT NULL AND s.at BETWEEN p.published+82800 AND p.published+90000 AND p.published>?"""
+ args=[int(time.time())-90*86400]
+ if account is not None:q+=' AND p.account_id=?';args.append(account)
+ for a,t,v,rn in c.execute(q,args):
+  if rn==1:groups[a,time.gmtime(t-10800).tm_hour].append(v)
+ eligible=[dict(account_id=a,hour=h,median=_stats.median(v),n=len(v)) for (a,h),v in groups.items() if len(v)>=3]
+ return sorted([x for x in eligible if sum(y['account_id']==x['account_id'] for y in eligible)>1],key=lambda x:-x['median'])
+
+def best_hours(account_id):
+ with db() as c:return [x['hour'] for x in _growth_hours(c,account_id)]
+
+@functools.lru_cache(maxsize=1024)
+def _growth_peers(path,account,clip_id,length,age,tol,period):
+ with db() as c:
+  return [x[0] for x in c.execute('''SELECT views FROM (
+    SELECT s.views,ROW_NUMBER() OVER(PARTITION BY p.clip_id ORDER BY ABS((s.at-p.published)-?)) AS rn
+    FROM publications p JOIN growth_samples s ON p.id=s.pid JOIN clips z ON z.id=p.clip_id
+    WHERE p.account_id=? AND p.status='publicado' AND p.clip_id!=? AND s.views IS NOT NULL
+    AND s.at BETWEEN p.published+? AND p.published+?
+    AND z.end-z.start BETWEEN ? AND ?
+   ) WHERE rn=1''',(age,account,clip_id,age-tol,age+tol,length*.6,length*1.5))]
+
+def _growth_rank(c,r,settings):
+ r.update({k:None for k in (*_GKEYS,'requests','vph','score','updated')},reason='Aguardando medições comparáveis.',alert='',history=[])
+ samples=c.execute('SELECT at,views,stats FROM growth_samples WHERE pid=? ORDER BY at DESC LIMIT 48',(r['id'],)).fetchall()
+ if not samples:return
+ t,v,data=samples[0];r.update(json.loads(data),updated=t)
+ r['history']=[dict(at=x[0],views=x[1]) for x in reversed(samples) if x[1] is not None]
+ alerts=[]
+ if (r['requests'] or 0)>=settings['requests']:alerts.append(f"{r['requests']} pessoas pediram continuação")
+ if v is not None:
+  prev=next((x for x in samples[1:] if x[1] is not None and x[0]<=t-900),None)
+  if prev:r['vph']=round((v-prev[1])*3600/(t-prev[0]),1)
+  age=t-(r['published'] or t)
+  if age>=900 and r['published']:
+   tol=min(86400,age//5)
+   peers=_growth_peers(str(DATA),r['account_id'],r['clip_id'],r['end']-r['start'],age,tol,int(time.time())//300)
+   if len(peers)>=3:
+    r['score']=round(100*sum((v>x)+.5*(v==x) for x in peers)/len(peers))
+    r['reason']=f"Percentil de visualizações entre {len(peers)} outros cortes da conta com idade e duração semelhantes. Mediana de {_stats.median(peers):g} visualizações."
+    if r['score']>=settings['score'] and v>_stats.median(peers):alerts.append('Acima da mediana da conta')
+ r['alert']=' · '.join(alerts)
+
+def growth_state():
+ profiles={p['id']:p['name'] for p in config()['profiles']}
+ rows=[];now=int(time.time());reports=[]
+ with db() as c:
+  settings=_growth_settings(c);hours=_growth_hours(c)
+  for x in c.execute("""SELECT p.id,p.clip_id,p.network,p.account_id,p.published,p.status,
+    z.title,z.start,z.end,z.job,z.part,z.series_id,z.render_json,j.profile_id,j.duration,j.archived,j.title AS source_title,g.error
+    FROM publications p JOIN clips z ON z.id=p.clip_id JOIN jobs j ON j.id=z.job LEFT JOIN growth_poll g ON g.pid=p.id
+    WHERE p.status='publicado' OR g.error!='' ORDER BY p.published DESC LIMIT 300"""):
+   r=dict(x);r['layout']=json.loads(r.pop('render_json') or '{}').get('layout','blur')
+   r['streamer']=profiles.get(r['profile_id'],'Perfil indisponível')
+   title=_gnorm(str(r.pop('source_title'))+' '+str(r['title']))
+   r['category']=next((s for s in ['GTA','Minecraft','Valorant','Fortnite','Free Fire','Futebol','Podcast'] if _gnorm(s) in title),'Outros')
+   r['remaining']=max(0,(r.pop('duration') or 0)-r['end']) if not r['archived'] else 0
+   r['cta']='O que você acha que aconteceu depois?' if r['remaining']>=15 else 'O que você achou deste momento?'
+   _growth_rank(c,r,settings);rows.append(r)
+  recent=[x for x in rows if (x['published'] or 0)>=now-604800]
+  if recent:
+   reports.append(f'Últimos 7 dias · {len(recent)} publicações monitoradas. {sum(bool(x["alert"]) for x in recent)} com sinais de oportunidade.')
+   for key,label in [('vph','Maior ritmo de visualizações por hora'),('requests','Mais pedidos de continuação'),('views','Mais visualizações acumuladas')]:
+    best=max(recent,key=lambda x:x[key] or 0)
+    if best[key]:reports.append(f"{label} · {best['streamer']} · {best['title']} ({best[key]})")
+   leaders=collections.defaultdict(list)
+   for row in recent:
+    if row['score'] is not None:leaders[row['streamer']].append(row['score'])
+   for name,values in leaders.items():
+    if len(values)>=3 and _stats.median(values)>=75:reports.append(f'{name} ficou no quartil superior por mediana ({len(values)} cortes com comparação).')
+   for x in hours[:4]:reports.append(f"{x['account_id']} · {x['hour']}h de Brasília · mediana de {x['median']:g} visualizações em 24 h, com {x['n']} publicações.")
+ return dict(rows=rows,reports=reports,hours=hours,settings=settings)
+
+def _growth_related(r,count):
+ # Conservative continuity check. Require speech around the cut, a shared topic and no overlaps.
+ start=r['end'];end=start+count*45
+ if r['remaining']<count*45 or any(x['start']<end and x['end']>start for x in used_intervals(r['job'])):return False
+ folder=DATA/str(r['job']);prev=_gnorm(r['title']);near=[]
+ for path in [folder/'transcricao.json',*sorted(folder.glob('bloco-*.json'))[:200]]:
+  if not path.is_file() or path.stat().st_size>10000000:continue
+  for seg in json.loads(path.read_text(encoding='utf-8')):
+   if start-15<=seg['start']<start:prev+=' '+_gnorm(seg['text'])
+   if start<=seg['start']<end:near.append(seg)
+ def terms(s):return {w for w in s.split() if len(w)>4 and w not in ('agora','muito','ainda','entao','gente','assim','nesse','parte','mesmo','quando','minha','porque','depois','antes')}
+ for i in range(count):
+  a=start+45*i;window=[s for s in near if a<=s['start']<a+45]
+  text=_gnorm(' '.join(s['text'] for s in window))
+  if not any(s['start']<a+10 for s in window) or not terms(prev)&terms(text):return False
+  prev=text
+ return True
+
+def _growth_auto():
+ if automation_config()['mode']!='auto' or config()['paused']:return
+ state=growth_state();cfg=state['settings'];count=cfg['parts']
+ if not cfg['auto'] or auto_room()<count:return
+ for r in state['rows']:
+  if not r['alert'] or r['archived'] or r['error'] or (r['updated'] or 0)<time.time()-3600:continue
+  cid=r['clip_id']
+  with db() as c:
+   job=c.execute("""SELECT j.* FROM jobs j JOIN clips z ON j.id=z.job WHERE z.id=? AND z.status='aprovado'
+    AND j.status IN ('revisao','aguardando') AND NOT EXISTS(SELECT 1 FROM growth_auto WHERE cid=z.id)""",(cid,)).fetchone()
+  if not job or not radar_permitted(job['profile_id'],job['source']) or not _growth_related(r,count):continue
+  with db() as c:
+   if not c.execute('INSERT OR IGNORE INTO growth_auto VALUES(?,?,?)',(cid,int(time.time()),count)).rowcount:continue
+  try:queue_request(dict(action='continue',clip_id=cid,count=count,seconds=45))
+  except ValueError:
+   log('Crescimento',f'Confira a última parte da sequência do corte {cid} antes de continuar.')
+   continue
+  log('Crescimento',f'Continuação do corte {cid} na fila. Confira o contexto antes de aprovar.')
+  break
+
+def growth_tick(force=False):
+ if not _GLOCK.acquire(False):return
+ try:
+  if not force and automation_config()['mode']=='manual':return
+  now=int(time.time())
+  with db() as c:
+   pending=c.execute("""SELECT p.* FROM publications p LEFT JOIN growth_poll g ON g.pid=p.id
+    WHERE p.remote_id IS NOT NULL AND p.remote_id!='' AND p.status IN ('publicado','processando','nativo','enviado')
+    AND p.scheduled<=? AND (COALESCE(g.due,0)<=? OR ?) ORDER BY COALESCE(g.due,0),p.scheduled DESC LIMIT 8""",(now,now,int(force))).fetchall()
+  for p in pending:
+   if STOP.is_set():break
+   with db() as c:
+    c.execute("INSERT OR IGNORE INTO growth_poll VALUES(?,0,'',?)",(p['id'],secrets.token_hex(24)))
+   try:
+    m=social_metrics(p['account_id'],p['remote_id'])
+    if not m:raise ValueError()
+    _growth_record(p,m,int(time.time()))
+   except Exception:
+    with db() as c:c.execute("UPDATE growth_poll SET error=?,due=? WHERE pid=?",('Métricas indisponíveis. Confira a conexão e as permissões da conta.',now+3600,p['id']))
+  if pending and not force:_growth_auto()
+ finally:_GLOCK.release()
+
+def _growth_sync():
+ with PRO_LOCKS[1]:growth_tick(True)
+
+def growth_action(body):
+ cmd=body['cmd']
+ if cmd=='settings':
+  settings={k:int(body[k]) for k in ('requests','score','parts')}
+  if not 1<=settings['requests']<=10000 or not 50<=settings['score']<=100 or not 1<=settings['parts']<=10:raise ValueError('Escolha 1 a 10.000 pedidos, nota de 50 a 100 e 1 a 10 partes.')
+  settings['auto']=body.get('auto') is True
+  with db() as c:c.execute('INSERT OR REPLACE INTO growth_cfg VALUES(1,?)',(json.dumps(settings),))
+  return {'message':'Alertas salvos. Geração automática só no modo avançado, para fontes autorizadas com indícios de continuidade.'}
+ if cmd=='continue':
+  return queue_request(dict(action='continue',clip_id=int(body['clip_id']),count=int(body.get('count',1)),seconds=45))
+ if cmd=='sync':
+  if not _GLOCK.locked() and not PRO_LOCKS[1].locked():threading.Thread(target=_growth_sync,daemon=True).start()
+  return {'message':'Consultando até 8 publicações por vez. Aguarde a atualização dos indicadores.'}
+ raise ValueError('Ação de crescimento inválida.')
+
+
+# Public samples only. Never pass provider-supplied URLs to the downloader.
+_RADAR_LOCK=threading.Lock()
+_RADAR_RIGHTS=threading.RLock()
+_RADAR_LINKS={
+ 'Google Trends':'https://trends.google.com/trending?geo=BR',
+ 'YouTube':'https://www.youtube.com/gaming',
+ 'Twitch':'https://www.twitch.tv/directory',
+ 'Kick':'https://kick.com/browse',
+ 'TikTok':'https://ads.tiktok.com/business/creativecenter/inspiration/popular/hashtag/pc/en',
+ 'Instagram':'https://www.instagram.com/explore/'}
+_RADAR_ENV={'YouTube':['CORTES_YOUTUBE_API_KEY'],'Twitch':['CORTES_TWITCH_CLIENT_ID','CORTES_TWITCH_TOKEN'],'Kick':['CORTES_KICK_TOKEN']}
+
+def radar_init():
+ with db() as c:
+  c.executescript("""
+  CREATE TABLE IF NOT EXISTS radar_rights(pid TEXT PRIMARY KEY,channel TEXT UNIQUE,since INTEGER);
+  CREATE TABLE IF NOT EXISTS radar_sources(label TEXT PRIMARY KEY,checked INTEGER,updated INTEGER,status TEXT);
+  CREATE TABLE IF NOT EXISTS radar_points(provider TEXT,k TEXT,ts INTEGER,n INTEGER,info TEXT,PRIMARY KEY(provider,k,ts));
+  CREATE INDEX IF NOT EXISTS radar_time ON radar_points(ts);
+  CREATE TABLE IF NOT EXISTS radar_claims(url TEXT PRIMARY KEY,channel TEXT,ts INTEGER);
+  CREATE TABLE IF NOT EXISTS radar_recordings(url TEXT PRIMARY KEY,channel TEXT,published INTEGER,title TEXT,duration INTEGER,ts INTEGER);
+  """)
+
+def radar_allowed():
+ ids={p['id']:p.get('channel_id') for p in config()['profiles']}
+ with db() as c:return {p:y for p,y in c.execute('SELECT pid,channel FROM radar_rights') if ids.get(p)==y}
+
+def radar_permitted(pid,url):
+ with db() as c:return bool(c.execute('SELECT 1 FROM (SELECT channel,url FROM radar_recordings UNION ALL SELECT channel,url FROM radar_claims) WHERE channel=? AND url=?',(radar_allowed().get(pid),url)).fetchone())
+
+def _radar_get(url,params=None,headers=None,xml=False):
+ import requests
+ with requests.get(url,params=params,headers=headers,timeout=(4,9),stream=True,allow_redirects=False) as r:
+  if r.status_code!=200:raise ValueError('HTTP '+str(r.status_code))
+  data=bytearray()
+  for block in r.iter_content(65536):
+   if len(data)+len(block)>2_000_000:raise ValueError()
+   data.extend(block)
+  if xml:
+   if b'<!DOCTYPE' in data.upper() or b'<!ENTITY' in data.upper():raise ValueError()
+   return ET.fromstring(data)
+  return json.loads(data)
+
+def _radar_yt(**params):
+ return _radar_get('https://www.googleapis.com/youtube/v3/videos',params,{'X-Goog-Api-Key':os.environ['CORTES_YOUTUBE_API_KEY']})['items']
+
+def _radar_samples(provider):
+ from collections import Counter
+ def put(kind,name,url,n,metric,reason,category='',country='',language='',image=''):
+  if name and n>=0:
+   yield dict(kind=kind,name=str(name)[:150],platform=provider,url=url,value=int(n),metric=metric,reason=reason,category=str(category)[:70],country=country,language=str(language)[:8],image=image)
+ if provider=='Google Trends':
+  tree=_radar_get('https://trends.google.com/trending/rss',{'geo':'BR'},xml=True)
+  for item in tree.findall('./channel/item')[:30]:
+   name=item.findtext('title','').strip()[:120]
+   traffic=item.findtext('{*}approx_traffic','').strip().upper()
+   m=re.fullmatch(r'([\d,.]+)\s*([KM]?)\+?',traffic)
+   if not m:continue
+   n=float(m[1].replace(',',''))*{'':1,'K':1000,'M':1000000}[m[2]]
+   yield from put('Assuntos',name,'https://trends.google.com/trends/explore?geo=BR&q='+urllib.parse.quote(name,safe=''),n,'buscas aprox.','Volume aproximado do feed Em alta, Brasil.','Pesquisa','BR')
+ elif provider=='YouTube':
+  for row in _radar_yt(part='snippet,statistics,contentDetails',chart='mostPopular',regionCode='BR',videoCategoryId='20',maxResults=40):
+   vid=row['id'];sn=row['snippet'];meta=row['statistics']
+   if not re.fullmatch('[A-Za-z0-9_-]{11}',vid) or 'viewCount' not in meta:continue
+   url='https://www.youtube.com/watch?v='+vid
+   im=sn.get('thumbnails',{}).get('medium',{}).get('url','')
+   args=('Jogos','BR',sn.get('defaultAudioLanguage',''),im if im.startswith('https://i.ytimg.com/') else '')
+   yield from put('Vídeos',sn['title'],url,int(meta['viewCount']),'visualizações','Total público de vídeo da lista BR de jogos. Canal '+sn['channelTitle'][:70],*args)
+   seconds=_radar_duration(row.get('contentDetails',{}).get('duration',''))
+   if seconds:
+    fmt='Até 1 min' if seconds<=60 else '1 a 3 min' if seconds<=180 else '3 a 15 min' if seconds<=900 else 'Acima de 15 min'
+    yield from put('Formatos',fmt,url,int(meta['viewCount']),'visualizações','Vídeo mais visto da amostra por duração. Sem inferir orientação.',*args)
+ else:
+  twitch=provider=='Twitch'
+  if twitch:
+   rows=_radar_get('https://api.twitch.tv/helix/streams',dict(language='pt',first=50),{'Client-Id':os.environ['CORTES_TWITCH_CLIENT_ID'],'Authorization':'Bearer '+os.environ['CORTES_TWITCH_TOKEN']})['data']
+  else:
+   rows=_radar_get('https://api.kick.com/public/v2/livestreams',dict(language_code=['pt','pt-BR'],limit=300),{'Authorization':'Bearer '+os.environ['CORTES_KICK_TOKEN']})['data']
+  games=Counter()
+  for row in sorted(rows,key=lambda x:int(x['viewer_count']),reverse=True)[:50]:
+   slug=row.get('user_login','') if twitch else row.get('channel',{}).get('slug','')
+   if not re.fullmatch('[a-zA-Z0-9_-]{1,100}',slug):continue
+   url=('https://www.twitch.tv/' if twitch else 'https://kick.com/')+slug
+   game=row.get('game_name') if twitch else (row.get('category') or {}).get('name')
+   n=int(row['viewer_count']);args=(game or 'Ao vivo','',row.get('language') or row.get('language_code','pt'))
+   yield from put('Streamers',row.get('user_name') or row.get('broadcaster_user',{}).get('username') or slug,url,n,'simultâneos','Audiência observada na live em português.',*args)
+   yield from put('Conteúdos',row.get('title') or row.get('stream_title') or slug,url,n,'simultâneos','Título observado ao vivo. A programação pode mudar.',*args)
+   if game:games[game]+=n
+  for game,n in games.items():
+   if game.lower() in ('just chatting','irl','slots & casino','music','sports','talk shows & podcasts','art'):continue
+   yield from put('Jogos',game,_RADAR_LINKS[provider],n,'simultâneos','Soma da amostra por categoria da plataforma. Pode incluir outras atividades.',game,'','pt')
+
+def _radar_duration(s):
+ m=re.fullmatch(r'PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?',s)
+ return sum(int(v or 0)*factor for v,factor in zip(m.groups(),(3600,60,1))) if m else None
+
+def _radar_feed(channel):
+ from datetime import datetime as dt
+ if not re.fullmatch('UC[A-Za-z0-9_-]{22}',channel):raise ValueError()
+ tree=_radar_get('https://www.youtube.com/feeds/videos.xml',dict(channel_id=channel),xml=True)
+ found={}
+ for item in tree.findall('{*}entry')[:15]:
+  vid=item.findtext('{*}videoId','')
+  if item.findtext('{*}channelId')!=channel or not re.fullmatch('[A-Za-z0-9_-]{11}',vid):continue
+  pub=int(dt.fromisoformat(item.findtext('{*}published').replace('Z','+00:00')).timestamp())
+  found[vid]=[pub,item.findtext('{*}title','')[:180],None]
+ if found and os.environ.get('CORTES_YOUTUBE_API_KEY'):
+  for row in _radar_yt(part='contentDetails,snippet',id=','.join(found)):
+   if row['id'] in found and row['snippet']['channelId']==channel:
+    found[row['id']][2]=_radar_duration(row['contentDetails']['duration']) if row['snippet'].get('liveBroadcastContent')=='none' else 0
+ return [('https://www.youtube.com/watch?v='+vid,channel,*info) for vid,info in found.items() if info[2]!=0]
+
+def _radar_scan(force=False):
+ if not _RADAR_LOCK.acquire(False):return
+ try:
+  interval=max(30,int(automation_config()['interval']))*60
+  channels=set(radar_allowed().values())
+  now=int(time.time())
+  with db() as c:
+   checks=dict(c.execute('SELECT label,checked FROM radar_sources'))
+   c.execute('DELETE FROM radar_points WHERE ts<?',(now-30*86400,))
+   # Compact older history into daily samples once per day.
+   if checks.get('compact',0)<now-86400:
+    c.execute('DELETE FROM radar_points WHERE ts<? AND rowid NOT IN (SELECT max(rowid) FROM radar_points WHERE ts<? GROUP BY provider,k,ts/86400)',(now-2*86400,now-2*86400))
+    c.execute("INSERT OR REPLACE INTO radar_sources VALUES ('compact',?,?, '')",(now,now))
+  for label in ['Google Trends',*_RADAR_ENV,*sorted(channels)]:
+   if STOP.is_set():return
+   if not all(os.environ.get(k) for k in _RADAR_ENV.get(label,[])):continue
+   if now-checks.get(label,0)<(300 if force else max(interval,3600 if label in _RADAR_ENV else 0)):continue
+   try:
+    if label in channels:
+     entries=_radar_feed(label)
+     with db() as c:
+      c.execute('DELETE FROM radar_recordings WHERE channel=?',(label,))
+      c.executemany('INSERT OR REPLACE INTO radar_recordings VALUES (?,?,?,?,?,?)',[(*e,now) for e in entries])
+     status_msg=f'{len(entries)} gravações no feed. Disponibilidade verificada ao preparar.'
+    else:
+     points={}
+     for p in _radar_samples(label):
+      k=p['kind']+'|'+(p['url'] if p['kind'] in ('Streamers','Vídeos') else p['name'])
+      if k not in points or points[k]['value']<p['value']:points[k]=p
+     with db() as c:
+      for k,p in points.items():
+       c.execute('INSERT OR REPLACE INTO radar_points VALUES (?,?,?,?,?)',(label,k,now,p['value'],json.dumps(p,ensure_ascii=False)))
+     status_msg='Amostra pública parcial. Valores observados na janela.' if points else 'Sem resultados no recorte. Dados anteriores preservados.'
+    if label=='Kick' and points:status_msg='Até 50 lives por audiência entre as primeiras 300 em português, por início mais antigo.'
+    updated=now
+   except Exception as e:
+    code=str(e) if re.fullmatch('HTTP [0-9]{3}',str(e)) else 'Confira internet e acesso'
+    status_msg=f'Consulta indisponível. {code}. Histórico preservado.';updated=0
+   with db() as c:
+    c.execute('INSERT INTO radar_sources VALUES(?,?,?,?) ON CONFLICT(label) DO UPDATE SET checked=excluded.checked,status=excluded.status,updated=CASE WHEN excluded.updated>0 THEN excluded.updated ELSE radar_sources.updated END',(label,now,updated,status_msg))
+ finally:_RADAR_LOCK.release()
+
+def _radar_rank(c,now):
+ groups=collections.defaultdict(list)
+ # Fetch one metadata record per key and only numbers for older observations.
+ for k,ts,n in c.execute('SELECT provider||k,ts,n FROM radar_points WHERE ts>=? ORDER BY ts DESC',(now-30*86400,)):
+  groups[k].append((ts,n))
+ latest={key:json.loads(info) for key,info,_ in c.execute('SELECT provider||k,info,max(ts) FROM radar_points GROUP BY provider,k')}
+ items=[]
+ for window,seconds in [('1h',3600),('24h',86400),('7d',604800),('30d',2592000)]:
+  rows=collections.defaultdict(list)
+  for k,history in groups.items():
+   ts,n=history[0]
+   if ts<now-seconds:continue
+   first,base=next((r for r in reversed(history) if r[0]>=now-seconds),(ts,n))
+   change=round((n-base)*3600/(ts-first),2) if ts>first else None
+   p=dict(latest[k],updated=ts,window=window,change=change)
+   rows[p['kind'],p['platform']].append(p)
+   if change and change>0 and base>0 and p['kind'] in ('Vídeos','Streamers','Assuntos'):
+    pct=round(100*(n-base)/base,1)
+    rows['Oportunidades',p['platform']].append(dict(p,kind='Oportunidades',value=pct,metric='% de alta',reason=f"De {base} para {n} {p['metric']} em {(ts-first)/3600:.1f} h. Amostras pequenas oscilam."))
+  for group in rows.values():items.extend(sorted(group,key=lambda x:x['value'],reverse=True)[:10])
+ return items
+
+@functools.lru_cache(maxsize=2)
+def _radar_cached(database,version,minute):
+ with db() as c:return _radar_rank(c,int(time.time()))
+
+def radar_state():
+ allowed=radar_allowed();profiles={p['id']:p['name'] for p in config()['profiles']}
+ with db() as c:
+  checks={r['label']:dict(r) for r in c.execute('SELECT * FROM radar_sources')}
+  sources=[];videos=[]
+  for label,url in _RADAR_LINKS.items():
+   status=checks.get(label,{}).get('status','Aguardando consulta')
+   keys=_RADAR_ENV.get(label,[])
+   if not all(os.environ.get(k) for k in keys):status='Configurar no Windows · '+' e '.join(keys)
+   if label in ('TikTok','Instagram'):status='Consulta manual. Sem ranking global autorizado conectado.'
+   sources.append(dict(name=label,status=status,url=url,updated=checks.get(label,{}).get('updated',0)))
+  for pid,channel in allowed.items():
+   check=checks.get(channel,{})
+   sources.append(dict(name=profiles[pid],status=check.get('status','Aguardando consulta'),url='https://www.youtube.com/channel/'+channel,updated=check.get('updated',0)))
+   for r in c.execute('SELECT r.*,j.status,j.archived FROM radar_recordings r LEFT JOIN jobs j ON j.source=r.url WHERE channel=? ORDER BY published DESC LIMIT 15',(channel,)):
+    videos.append(dict(url=r['url'],title=r['title'],creator=profiles[pid],date=time.strftime('%d/%m/%Y',time.gmtime(r['published']-10800)),duration=r['duration'],platform='YouTube',status='Arquivada' if r['archived'] else r['status'] or 'Verificar ao preparar',chat='A verificar'))
+  items=_radar_cached(str(DATA),tuple((k,v['checked']) for k,v in sorted(checks.items())),int(time.time()/60))
+ return dict(items=items,sources=sources,allowed=list(allowed),videos=videos,busy=_RADAR_LOCK.locked())
+
+def _radar_queue(url,auto=False):
+ with _RADAR_RIGHTS:
+  permitted={v:k for k,v in radar_allowed().items()}
+  cfg=config()
+  with db() as c:
+   c.execute('BEGIN IMMEDIATE')
+   video=c.execute('SELECT r.*,a.since FROM radar_recordings r JOIN radar_rights a USING(channel) WHERE url=?',(url,)).fetchone()
+   if not video or video['channel'] not in permitted or not re.fullmatch(r'https://www\.youtube\.com/watch\?v=[A-Za-z0-9_-]{11}',url):raise ValueError('Autorize este canal e escolha uma gravação do feed.')
+   if auto and (c.execute('SELECT 1 FROM radar_claims WHERE url=?',(url,)).fetchone() or video['published']<=video['since'] or video['published']>time.time() or video['ts']<time.time()-86400):raise ValueError('Fora do período automático.')
+   if video['duration'] and video['duration']>cfg['max_source_minutes']*60:raise ValueError('Duração acima do limite configurado.')
+   pid=permitted[video['channel']]
+   for r in c.execute('SELECT id,source,status,archived,profile_id FROM jobs'):
+    if source_key(r['source'])==source_key(url):
+     if r['archived'] or r['status']!='aguardando' or r['profile_id']!=pid or c.execute('SELECT 1 FROM clips WHERE job=?',(r['id'],)).fetchone():raise ValueError('Gravação já cadastrada. Confira a biblioteca.')
+     j=r['id'];break
+   else:j=c.execute("INSERT INTO jobs(source,title,status,profile_id) VALUES (?,?,'aguardando',?)",(url,video['title'],pid)).lastrowid
+   c.execute('INSERT OR IGNORE INTO radar_claims VALUES (?,?,?)',(url,video['channel'],int(time.time())))
+  opts=dict(cfg.get('brands',{}).get(pid,{}),layout='blur',hook='',presentation='complete')
+  return queue_request(dict(id=j,action='generate',count=1,render=opts))
+
+def radar_tick():
+ if automation_config()['mode'] not in ('semi','auto'):return
+ _radar_scan()
+ if config()['paused'] or automation_config()['mode']=='manual' or auto_room()<1:return
+ with db() as c:
+  rows=c.execute("SELECT r.url FROM radar_recordings r JOIN radar_rights a USING(channel) LEFT JOIN jobs j ON j.source=r.url WHERE published>since AND r.url NOT IN (SELECT url FROM radar_claims) AND (j.id IS NULL OR (j.status='aguardando' AND j.archived=0 AND j.started IS NULL)) ORDER BY published DESC LIMIT 30").fetchall()
+ for r in rows:
+  try:_radar_queue(r['url'],True);break
+  except ValueError:continue
+
+def radar_action(body):
+ cmd=body.get('cmd',str(body.get('action','')).removeprefix('radar_'))
+ if cmd=='allow':
+  pid=str(body.get('profile_id',''))
+  with _RADAR_RIGHTS,db() as c:
+   c.execute('BEGIN IMMEDIATE')
+   if body.get('confirmed') is False:
+    c.execute('DELETE FROM radar_rights WHERE pid=?',(pid,))
+    return {'message':'Autorização removida para novos pedidos. Confira os trabalhos já na fila.'}
+   channel=next((p.get('channel_id') for p in config()['profiles'] if p['id']==pid),'')
+   if body.get('confirmed') is not True or not re.fullmatch('UC[A-Za-z0-9_-]{22}',channel or ''):raise ValueError('Cadastre o ID do canal YouTube e confirme os direitos de uso.')
+   if c.execute('SELECT 1 FROM radar_rights WHERE channel=? AND pid<>?',(channel,pid)).fetchone():raise ValueError('Canal já associado a outro perfil.')
+   c.execute('INSERT OR REPLACE INTO radar_rights VALUES (?,?,?)',(pid,channel,int(time.time())))
+  return {'message':'Canal autorizado. Atualize o radar para consultar o feed.'}
+ if cmd=='queue':return _radar_queue(str(body['url']))
+ if cmd=='refresh':
+  if _RADAR_LOCK.locked():return {'message':'Consulta em andamento.'}
+  threading.Thread(target=_radar_scan,args=(True,),daemon=True).start()
+  return {'message':'Consulta solicitada. Fontes consultadas nos últimos 5 min usam o cache.'}
+ raise ValueError('Ação de radar inválida.')
 
 class Handler(BaseHTTPRequestHandler):
  def log_message(self,*args):pass
+ def end_headers(self):
+  nonce=getattr(self,'nonce','')
+  for k,v in [('X-Frame-Options','DENY'),('Cross-Origin-Resource-Policy','same-origin'),('Cache-Control','no-store'),('Referrer-Policy','no-referrer'),('X-Content-Type-Options','nosniff'),('Content-Security-Policy',"frame-ancestors 'none'; object-src 'none'; base-uri 'none'; connect-src 'self'; script-src 'nonce-"+nonce+"'; form-action 'self'")]:self.send_header(k,v)
+  super().end_headers()
  def send(self,obj,code=200):
   body=json.dumps(obj,ensure_ascii=False).encode();self.send_response(code);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
  def do_HEAD(self):self.do_GET()
@@ -1029,11 +2069,18 @@ class Handler(BaseHTTPRequestHandler):
   path=urllib.parse.urlparse(self.path).path
   if path=='/oauth/google':
    try:
-    auth_finish(urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query));self.send({'message':'YouTube conectado nesta sessão. Volte ao Cortes Studio.'})
+    auth_finish(urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query));self.send({'message':'YouTube conectado. Volte ao Cortes Studio.'})
    except Exception:self.send({'error':'Autorização não concluída. Inicie novamente pelo aplicativo.'},400)
    return
   if path=='/':
-   body=(ROOT/'templates'/'index.html').read_text(encoding='utf-8').replace('__TOKEN__',TOKEN).encode();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.end_headers();self.wfile.write(body)
+   self.nonce=secrets.token_urlsafe(24)
+   body=(ROOT/'templates'/'index.html').read_text(encoding='utf-8').replace('__TOKEN__',TOKEN).replace('<script>',f'<script nonce="{self.nonce}">').encode();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.end_headers();self.wfile.write(body)
+  elif path=='/api/pro':
+   if self.headers.get('X-Token')!=TOKEN:return self.send({'error':'Acesso negado'},403)
+   try:self.send(pro_state())
+   except Exception as e:
+    log('Painel',type(e).__name__)
+    self.send({'error':'Não foi possível consultar os módulos. Reabra o programa.'},500)
   elif path=='/api/state':
    with db() as c:self.send({'version':VERSION,'config':config(),'jobs':[dict(r) for r in c.execute('SELECT * FROM jobs ORDER BY id DESC LIMIT 300')],'clips':[dict(r) for r in c.execute('SELECT * FROM clips ORDER BY id DESC LIMIT 2000')], 'analyses':[dict(r) for r in c.execute('SELECT * FROM analyses ORDER BY rowid DESC LIMIT 100')],'progress':progress_snapshot(),'events':[dict(r) for r in c.execute('SELECT * FROM events ORDER BY id DESC LIMIT 15')]})
   elif path.startswith('/api/timeline/'):
@@ -1084,11 +2131,23 @@ class Handler(BaseHTTPRequestHandler):
   if self.headers.get('Host') not in ('127.0.0.1:8765','localhost:8765') or self.headers.get('X-Token')!=TOKEN:return self.send({'error':'Acesso negado'},403)
   try:
    n=int(self.headers.get('Content-Length','0'))
-   if not 0<n<200000:raise ValueError('Pedido inválido')
+   if not 0<n<1800000:raise ValueError('Pedido inválido')
    body=json.loads(self.rfile.read(n));action=body['action']
+   if action in ('social','growth','radar','distribution','automation','approve_many'):
+    try:
+     if action=='approve_many':result=bulk_approval(body['ids'])
+     else:result={'social':social_action,'growth':growth_action,'radar':radar_action,'distribution':distribution_action,'automation':automation_save}[action](body)
+     return self.send(result or {'ok':True})
+    except ValueError as err:
+     msg=str(err)
+     if re.search(r'(?i)(bearer |access_token=|client_secret=|[?&]key=)',msg):msg='Verifique as credenciais e permissões da rede.'
+     return self.send({'error':msg[:400]},400)
+    except Exception as err:
+     log('Painel','Falha em '+action+' ('+type(err).__name__+')')
+     return self.send({'error':'Operação indisponível. Confira as configurações e tente novamente.'},400)
    if action=='auth':return self.send(auth_start())
    if action=='logout':
-    OAUTH.clear();return self.send({'message':'Sessão local encerrada.'})
+    social_logout();return self.send({'message':'Sessão local encerrada.'})
    if action=='publish':return self.send(send_reviewed(body))
    if action=='detect':return self.send(framing_suggestion(int(body['id']),float(body['t']),body.get('duo')))
    if action=='control':return self.send(control(int(body['id']),body['command']))
@@ -1118,7 +2177,6 @@ class Handler(BaseHTTPRequestHandler):
       if body['active_profile'] not in [p['id'] for p in cfg['profiles']]:raise ValueError('Perfil inválido')
       cfg['active_profile']=body['active_profile']
      if 'new_profile' in body:
-      import re
       p=body['new_profile'];name=str(p['name']).strip()[:80];channel=str(p.get('channel_id','')).strip();credit=str(p.get('credit','')).strip()[:150] or name
       if not name or not credit:raise ValueError('Preencha nome e crédito')
       if channel and not re.fullmatch(r'UC[A-Za-z0-9_-]{22}',channel):raise ValueError('ID de canal inválido: use UC seguido de 22 caracteres, ou deixe vazio para arquivos locais/links.')
@@ -1146,13 +2204,18 @@ class Handler(BaseHTTPRequestHandler):
    elif action=='retry':
     with db() as c:c.execute("UPDATE jobs SET status='fila',error='' WHERE id=? AND status IN ('erro','interrompido')",(int(body['id']),))
    elif action in ('approve','reject','restore'):
-    with db() as c:c.execute('UPDATE clips SET status=? WHERE id=?',('aprovado' if action=='approve' else ('revisao' if action=='restore' else 'rejeitado'),int(body['id'])))
+    with db() as c:
+     c.execute('BEGIN IMMEDIATE')
+     if action!='approve':
+      if c.execute("SELECT 1 FROM publications WHERE clip_id=? AND status IN ('enviando','nativo')",(int(body['id']),)).fetchone():raise ValueError('Envio em curso ou programado na plataforma. Confira a conta de destino.')
+      c.execute("UPDATE publications SET status='cancelado',error='Aprovação retirada.' WHERE clip_id=? AND status IN ('agendado','falhou')",(int(body['id']),))
+     c.execute('UPDATE clips SET status=? WHERE id=?',('aprovado' if action=='approve' else ('revisao' if action=='restore' else 'rejeitado'),int(body['id'])))
    else:raise ValueError('Ação desconhecida')
    WAKE.set();self.send({'ok':True})
   except Exception as e:self.send({'error':str(e)},400)
 
 if __name__=='__main__':
- init();server=ThreadingHTTPServer(('127.0.0.1',8765),Handler)
+ server=ThreadingHTTPServer(('127.0.0.1',8765),Handler);init();start_automation()
  threading.Thread(target=worker,daemon=True).start()
  print('Cortes Studio: http://127.0.0.1:8765 — mantenha esta janela aberta.')
  if '--no-browser' not in sys.argv:webbrowser.open('http://127.0.0.1:8765')
