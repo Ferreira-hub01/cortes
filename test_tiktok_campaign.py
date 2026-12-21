@@ -15,6 +15,7 @@ class CampaignIntegration(unittest.TestCase):
         self.addCleanup(test_v060.NewRelease.tearDown,self)
         self.enterContext(patch.object(app,'OAUTH',{}))
         self.enterContext(patch.dict(app.os.environ,{},clear=True))
+        self.enterContext(patch.object(app,'probe',return_value={'streams':[{'codec_type':'video','width':720,'height':1280}],'format':{'duration':'15'}}))
         self.client=self.enterContext(patch.object(app,'BufferClient')).return_value
         self.client.list_organizations.return_value=[{'id':'org','name':'Equipe'}]
         self.client.list_channels.return_value=[{'id':'male','organizationId':'org','name':'homem','service':'tiktok','isDisconnected':False,'isLocked':False}]
@@ -92,6 +93,40 @@ class CampaignIntegration(unittest.TestCase):
                     if auth:self.assertEqual(len(data['profiles']),3)
                     c.close()
             finally:server.shutdown();t.join(5)
+    def test_read_only_three_destinations(self):
+        channels=[dict(id=slug,organizationId='org',name=slug,displayName=slug,service='tiktok',
+                       isDisconnected=False,isLocked=False,isQueuePaused=False,allowedActions=['scheduleUpdates'])
+                  for slug in ('male','female','general')]
+        self.client.list_channels.return_value=channels
+        with patch.object(app,'HOMOLOGATION',True):
+            self.action('key',key='private')
+            self.action('organization',organization_id='org')
+            mappings=[{'profile_id':i,'channel_id':slug,'name':'Profile '+str(i),'followers':100*i}
+                      for i,slug in enumerate(('male','female','general'),1)]
+            with self.assertRaises(ValueError):
+                self.action('bind_all',mappings=mappings[:2]+[dict(mappings[2],channel_id='male')],confirmed=True)
+            with self.assertRaises(ValueError):
+                self.action('bind_all',mappings=mappings[:2]+[dict(mappings[2],followers=-1)],confirmed=True)
+            self.assertTrue(all(not x['buffer_channel_id'] for x in app.campaign_state()['profiles']))
+            r=self.action('bind_all',mappings=mappings,confirmed=True)
+            self.assertTrue(r['all_ready'])
+            self.assertTrue(self.action('check_connections')['all_ready'])
+            profiles=app.campaign_state()['profiles']
+            self.assertEqual([x['followers'] for x in profiles],[100,200,300])
+            self.assertTrue(all(x['paused'] for x in profiles))
+            channels[1]['allowedActions']=[]
+            self.assertFalse(self.action('check_connections')['all_ready'])
+            with self.assertRaises(ValueError):self.action('enabled',enabled=True,confirmed=True)
+            with self.assertRaises(ValueError):app.campaign_action(self.enqueue)
+            app.campaign_tick()
+            self.client.upload_video.assert_not_called()
+            self.client.create_post.assert_not_called()
+    def test_invalid_media_never_enqueued(self):
+        self.connect()
+        with patch.object(app,'probe',return_value={'streams':[],'format':{'duration':'3'}}):
+            with self.assertRaisesRegex(ValueError,'FFprobe'):app.campaign_action(self.enqueue)
+        self.assertFalse(app.campaign_state()['queue'])
+        self.client.create_post.assert_not_called()
     def test_reject_legacy_distribution(self):
         self.connect()
         app.campaign_action(self.enqueue)

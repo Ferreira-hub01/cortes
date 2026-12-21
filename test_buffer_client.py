@@ -22,7 +22,7 @@ def gql(**data):
 
 def channel(**changes):
     return dict(id='ch1', service='tiktok', name='teste', organizationId='org1',
-                isLocked=False, isDisconnected=False, isQueuePaused=False, **changes)
+                isLocked=False, isDisconnected=False, isQueuePaused=False, allowedActions=['scheduleUpdates'], **changes)
 
 
 def created(**changes):

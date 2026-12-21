@@ -28,7 +28,7 @@ SINGLE_UPLOAD_LIMIT = 100 * 1024 * 1024
 CHUNK_SIZE = 48 * 1024 * 1024
 VIDEO_EXTENSIONS = {'.mp4', '.mov', '.m4v', '.avi', '.webm'}
 POST_STATES = {'draft', 'needs_approval', 'scheduled', 'sending', 'sent', 'error'}
-_CHANNEL_FIELDS = 'id name displayName service organizationId type isDisconnected isLocked isQueuePaused timezone'
+_CHANNEL_FIELDS = 'id name displayName service organizationId type isDisconnected isLocked isQueuePaused timezone allowedActions externalLink'
 _POST_FIELDS = 'id status dueAt sentAt channelId text schedulingType error { message }'
 
 
@@ -346,6 +346,8 @@ class BufferClient:
             raise BufferError('Canal bloqueado ou status indisponível.')
         if channel.get('isDisconnected') is not False:
             raise BufferError('Canal desconectado ou status indisponível.')
+        if not draft and 'scheduleUpdates' not in (channel.get('allowedActions') or []):
+            raise BufferError('O canal não informa permissão de agendamento.')
         if not draft and channel.get('isQueuePaused') is not False:
             raise BufferError('A fila do canal está pausada ou não confirmada.')
         # Re-check time after channel request, so a slow lookup does not result in past schedule.

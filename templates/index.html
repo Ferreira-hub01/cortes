@@ -372,7 +372,7 @@ const studio=el('div');studio.id='studio';const proPanel=$('#pro');
 for(const node of [...main.children])if(node.id!=='toast' && node!==proPanel && !['SCRIPT','STYLE'].includes(node.tagName))studio.append(node)
 main.append(proPanel,studio)
 const campaignsPanel=el('section',undefined,'card');campaignsPanel.id='campaigns';campaignsPanel.hidden=true;main.append(campaignsPanel);
-let campaignData={},campaignOrgs=[],campaignChannels=[],campaignBusy=false;
+let campaignData={},campaignOrgs=[],campaignChannels=[],campaignBusy=false,campaignReport=null;
 const cAction=(cmd,fields={})=>api({action:'campaign',cmd,...fields});
 const cTime=t=>new Date(t*1000).toLocaleString('pt-BR',{timeZone:'America/Sao_Paulo',dateStyle:'short',timeStyle:'short'});
 function cButton(label,fn,secondary=false){
@@ -393,19 +393,50 @@ function renderCampaigns(){
  let d=campaignData,settings=d.settings||{},profiles=d.profiles||[],rows=d.queue||[];
  campaignsPanel.replaceChildren();
  let title=el('div',undefined,'row');title.append(el('h1','Central TikTok'),cButton('Atualizar',cReload,true),cLink('Abrir Buffer','https://publish.buffer.com/'));campaignsPanel.append(title,el('p','Três perfis independentes · Meta de 1.000 seguidores por perfil · Agendamento com revisão e direitos de uso.'));
+ if(d.homologation)campaignsPanel.append(el('div','MODO DE HOMOLOGAÇÃO — somente consultas e configuração local. Nenhum worker de envio ativo.','card'));
  let connection=el('div',undefined,'card');connection.append(el('h2','1. Conectar Buffer'),el('p',d.has_key?'Chave configurada localmente (não exibida).':'Crie a conta grátis no Buffer, conecte os três TikToks e gere uma chave em Settings → API. Não envie a chave pelo chat.'));
  let k=cInput('password','','Chave da API Buffer');k.autocomplete='off';
  let kr=el('div',undefined,'row');kr.append(k,cButton('Verificar e guardar',async()=>{
   const val=k.value.trim();if(!val)throw Error('Informe a chave API.');
-  try{let r=await cAction('key',{key:val});campaignOrgs=r.organizations||[];campaignChannels=[];toast(r.message);await cReload()}finally{k.value=''}
+  try{let r=await cAction('key',{key:val});campaignOrgs=r.organizations||[];campaignChannels=[];campaignReport=null;toast(r.message);if(campaignOrgs.length===1){let o=await cAction('organization',{organization_id:campaignOrgs[0].id});campaignChannels=o.channels||[];toast(o.message)}await cReload()}finally{k.value=''}
  }),cLink('Configurar API','https://developers.buffer.com/guides/authentication.html'));connection.append(kr);
  if(d.has_key){
   const org=cSelect([['','Selecione a organização'],...campaignOrgs.map(x=>[x.id,x.name||x.id]),...(settings.organization_id&&!campaignOrgs.some(x=>x.id===settings.organization_id)?[[settings.organization_id,'Organização vinculada']]:[])],settings.organization_id||'');
-  const or=el('div',undefined,'row');or.append(org,cButton('Buscar organizações',async()=>{let r=await cAction('organizations');campaignOrgs=r.organizations||[];renderCampaigns()},true),cButton('Selecionar organização',async()=>{if(!org.value)throw Error('Selecione uma organização.');let r=await cAction('organization',{organization_id:org.value});campaignChannels=r.channels||[];toast(r.message);await cReload()},true));
+  const or=el('div',undefined,'row');or.append(org,cButton('Buscar organizações',async()=>{let r=await cAction('organizations');campaignOrgs=r.organizations||[];renderCampaigns()},true),cButton('Selecionar organização',async()=>{if(!org.value)throw Error('Selecione uma organização.');let r=await cAction('organization',{organization_id:org.value});campaignChannels=r.channels||[];campaignReport=null;toast(r.message);await cReload()},true));
   connection.append(or);
   if(settings.organization_id)connection.append(cButton('Carregar canais TikTok',async()=>{let r=await cAction('channels');campaignChannels=r.channels||[];renderCampaigns()},true));
  }
  campaignsPanel.append(connection);
+ if(settings.organization_id&&d.has_key){
+  let check=el('div',undefined,'card');check.append(el('h2','Homologar os três destinos'),
+   el('p','Escolha os canais pelo nome e @ reais. Registre os seguidores observados, sem confundir a meta com a elegibilidade Shop. Esta etapa só consulta o Buffer e grava preferências locais.'));
+  if(campaignChannels.length===0)check.append(cButton('Carregar contas conectadas',async()=>{let r=await cAction('channels');campaignChannels=r.channels||[];renderCampaigns()},true));
+  else{
+   const mapping=[];
+   for(const p of profiles){
+    const row=el('div',undefined,'grid');
+    const choices=[['','Selecione o canal TikTok'],...campaignChannels.map(x=>[x.id,[x.displayName,x.name,x.isDisconnected?'Desconectado':'',x.isLocked?'Bloqueado':''].filter(Boolean).join(' · ')||x.id])];
+    const channel=cSelect(choices,p.buffer_channel_id||'');
+    const name=cInput('text',p.name,'Nome do perfil');name.maxLength=80;
+    const followers=cInput('number',p.followers==null?'':String(p.followers),'Seguidores observados');followers.min='0';followers.step='1';
+    row.append(cField(p.name+' — destino',channel),cField('Nome da marca',name),cField('Seguidores (se souber)',followers));check.append(row);
+    mapping.push({p,channel,name,followers});
+   }
+   check.append(cButton('Vincular e homologar os três',async()=>{
+    let mappings=mapping.map(x=>({profile_id:x.p.id,channel_id:x.channel.value,name:x.name.value,followers:x.followers.value===''?null:Number(x.followers.value)}));
+    if(mappings.some(x=>!x.channel_id||!x.name.trim()||(x.followers!==null&&(!Number.isSafeInteger(x.followers)||x.followers<0)))||new Set(mappings.map(x=>x.channel_id)).size!==3)throw Error('Selecione três contas diferentes e confira as contagens.');
+    if(!confirm('Confirme os três destinos selecionados. Todos ficarão pausados; nenhum vídeo será enviado.'))return;
+    campaignReport=await cAction('bind_all',{mappings,confirmed:true});toast(campaignReport.message);await cReload();
+   }));
+  }
+  check.append(cButton('Conferir conexões (sem enviar vídeo)',async()=>{campaignReport=await cAction('check_connections');toast(campaignReport.message);renderCampaigns()},true));
+  if(campaignReport){
+   check.append(el('strong',campaignReport.all_ready?'3 destinos aptos para teste controlado de envio.':'Há destinos que precisam de revisão.'),
+   el('p','Permissão de agendamento não confirma aceitação de mídia, publicação ou elegibilidade Shop.'));
+   for(const r of campaignReport.profiles||[]){let p=profiles.find(x=>x.id===r.profile_id);check.append(el('p',(p?.name||r.profile_name||'Perfil')+' · '+(r.display_name||r.name||'sem conta')+' · '+(r.ready_for_test?'Conectado, fila aberta e permissão informada':r.reason)))}
+  }
+  campaignsPanel.append(check);
+ }
  let cards=el('div',undefined,'campaign-grid');
  for(const p of profiles){
   let box=el('article',undefined,'card');box.append(el('h2',p.name),el('p',p.buffer_channel_id?(p.handle||p.buffer_channel_id)+(p.paused?' · Pausado':' · Ativo'):'Sem destino conectado'));
@@ -416,10 +447,11 @@ function renderCampaigns(){
   let ch=cSelect([['','Sem canal'],...campaignChannels.map(x=>[x.id,[x.name||x.displayName||x.id,x.isDisconnected?'Desconectado':'',x.isLocked?'Bloqueado':''].filter(Boolean).join(' · ')]),...(p.buffer_channel_id&&!campaignChannels.some(x=>x.id===p.buffer_channel_id)?[[p.buffer_channel_id,p.handle||p.buffer_channel_id]]:[])],p.buffer_channel_id||'');
   let br=el('div',undefined,'row');br.append(ch,cButton('Vincular',async()=>{const label=ch.options[ch.selectedIndex]?.textContent||'Sem canal';if(!confirm('Vincular '+p.name+' a '+label+'? Confira o perfil real no Buffer.'))return;let r=await cAction('bind',{profile_id:p.id,channel_id:ch.value,confirmed:true});toast(r.message);await cReload()},true));box.append(cField('Canal de destino',br));
   let limit=cSelect([[4,'4 vídeos/dia'],[5,'5 vídeos/dia'],[6,'6 vídeos/dia']],p.daily_limit);
-  let pr=el('div',undefined,'row');pr.append(limit,cButton('Salvar limite',async()=>{let r=await cAction('profile',{profile_id:p.id,paused:p.paused,daily_limit:Number(limit.value)});toast(r.message);await cReload()},true),cButton(p.paused?'Ativar perfil':'Pausar perfil',async()=>{if(!p.paused||confirm('Ativar '+p.name+' para a fila aprovada?')){let r=await cAction('profile',{profile_id:p.id,paused:!p.paused,daily_limit:Number(limit.value)});toast(r.message);await cReload()}},!p.paused));box.append(pr);
+  let pr=el('div',undefined,'row');pr.append(limit,cButton('Salvar limite',async()=>{let r=await cAction('profile',{profile_id:p.id,paused:p.paused,daily_limit:Number(limit.value)});toast(r.message);await cReload()},true),cButton(p.paused?'Ativar perfil':'Pausar perfil',async()=>{if(!p.paused||confirm('Ativar '+p.name+' para a fila aprovada?')){let r=await cAction('profile',{profile_id:p.id,paused:!p.paused,daily_limit:Number(limit.value)});toast(r.message);await cReload()}},!p.paused));if(!d.homologation)box.append(pr);
   let mine=rows.filter(x=>x.profile_id===p.id);box.append(el('small',mine.filter(x=>x.status==='queued').length+' na fila · '+mine.filter(x=>x.status==='scheduled').length+' aceitos como agendamento · '+mine.filter(x=>x.status==='needs_review').length+' a conferir'));cards.append(box);
  }
  campaignsPanel.append(cards);
+ if(d.homologation){campaignsPanel.append(el('p','Após conferir os três destinos, feche a homologação. Nenhuma fila foi iniciada e a versão estável não foi modificada.'));return}
  let radar=el('div',undefined,'card');radar.append(el('h2','2. Radar dos três nichos'),el('p','Busca de referências no YouTube Data API. Nenhuma referência dá autorização automática para recortar ou repostar. O radar diário roda a partir das 07h (Brasília) com o programa aberto.'));
  radar.append(cButton(settings.radar_enabled?'Desativar radar diário':'Ativar radar diário',async()=>{let r=await cAction('radar_enabled',{enabled:!settings.radar_enabled});toast(r.message);await cReload()},true));
  if(!d.has_youtube_key)radar.append(el('p','Configure a chave YouTube no menu Radar de tendências. O radar não baixa vídeos.'));
@@ -470,6 +502,7 @@ function renderCampaigns(){
 
 
 window.proGo=async key=>{
+ if(state.homologation)key='campaigns';
  const target=studioTargets[key];
  const isCampaign=key==='campaigns';campaignsPanel.hidden=!isCampaign;studio.hidden=!target;proPanel.hidden=!!target||isCampaign;
  for(const b of nav.querySelectorAll('button')){
@@ -485,7 +518,7 @@ window.proGo=async key=>{
   window.scrollTo(0,0);try{await openPro(key)}catch(e){toast(e.message)}
  }
 };
-(async()=>{await refresh();await proGo('overview');setInterval(refresh,4000)})();
+(async()=>{await refresh();if(state.homologation){for(const b of nav.querySelectorAll('button'))if(b.dataset.tab!=='campaigns')b.hidden=true;}await proGo(state.homologation?'campaigns':'overview');setInterval(refresh,4000)})();
 </script>
 
 </html>
