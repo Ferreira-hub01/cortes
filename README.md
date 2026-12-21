@@ -1,4 +1,20 @@
-# Cortes Studio · 0.11.1
+# Cortes Studio · 0.12.0 (Central TikTok · piloto)
+
+
+## Piloto 0.12.0 — Central TikTok e Buffer
+
+**Este branch é de homologação; não é uma atualização automática do canal estável.** O manifest estável permanece 0.11.1. Instale a cópia de teste em uma pasta separada (não sobrescreva a instalação em uso); use `INSTALAR.bat` se faltar o ambiente e `INICIAR.bat`. Para usar cortes existentes no piloto, feche o Studio anterior e faça uma cópia de segurança das pastas de dados/saída/entrada e da configuração, sem compartilhar credenciais. Não abra duas instâncias na porta 8765. Não migre dados de produção sem backup.
+
+- Central TikTok: Masculino, Feminino e Achadinhos, alvo de 1.000 seguidores por conta, quatro publicações diárias iniciais, limite configurável de 4–6, destino exclusivo e pausa individual. O número de seguidores é uma observação manual, não uma medição automática.
+- Buffer: crie conta e conecte os três perfis; Settings → API, gere chave com permissão de leitura de organização/canais/posts, escrita de posts e leitura/escrita de assets. No menu Central TikTok cole no campo de senha (DPAPI no Windows; sessão somente em outros sistemas), verifique organizações, escolha a organização, carregue canais e vincule cada perfil. Nunca cole a chave em mensagens ou arquivos versionados.
+- A publicação exige MP4 aprovado no Studio, destino, horário futuro, confirmação explícita dos direitos de uso e da revisão, e declaração IA/publicidade quando aplicável. O worker só envia se o perfil e a automação estiverem ativos. Agendado significa que o Buffer aceitou o pedido; a consulta de status remoto ocorre sob demanda.
+- A fila impede o mesmo arquivo (SHA-256) de entrar duas vezes, inclusive entre perfis, e evita conflito com a distribuição TikTok original. Limites locais de até 10 pendentes por canal e 4–6 por dia; não enxerga outros agendamentos feitos fora do Studio. O hash não detecta versões visualmente parecidas. Erros ou resultados ambíguos exigem conferência manual no Buffer. A fila não oferece repetição automática; cancelamentos preservam o histórico. Pausar o programa não cancela publicações já agendadas na nuvem.
+- Radar de nichos: consulta metadados de vídeos pela API YouTube Data v3 com a chave do Radar existente; cache de 30 minutos para pesquisas manuais, e consulta diária a partir das 07:00 no horário de Brasília se ativada e com o computador ligado. Não faz scraping, download de referências, publicação automática de mídia alheia ou pesquisa global de trends TikTok. Os links externos são referências manuais.
+- Primeiro teste real: um vídeo original por perfil, no horário futuro, mantendo a produção anterior intacta. Nenhuma conta real foi usada nos testes nesta etapa. A marcação de produtos Shop, elegibilidade, música nativa e efeitos continuam a requerer verificação/finalização apropriada na plataforma.
+
+[Playbook operacional completo](docs/OPERACAO_TIKTOK.md).
+
+---
 
 ## Atualização 0.11.1 — conexões e radar
 

@@ -67,7 +67,7 @@ nav.innerHTML='<strong><svg width="26" height="26" viewBox="0 0 28 28" fill="non
 const queue=$('#jobs').parentElement,settings=$('#updates').parentElement;
 const studioTargets={library,design,batch,review,profiles,settings,queue};
 const menuRows=[
- ['ESTÚDIO'],['overview','Visão geral'],['radar','Radar de tendências'],['streamers','Streamers'],
+ ['ESTÚDIO'],['overview','Visão geral'],['campaigns','Central TikTok'],['radar','Radar de tendências'],['streamers','Streamers'],
  ['CRIAÇÃO'],['library','Biblioteca'],['batch','Gerador de cortes'],['design','Editor de vídeo'],['queue','Fila de produção'],['review','Revisar cortes'],
  ['DISTRIBUIÇÃO'],['distribution','Preparar envios'],['calendar','Calendário'],['hours','Melhores horários'],['growth','Crescimento'],['reports','Relatórios'],
  ['PREFERÊNCIAS'],['accounts','Contas conectadas'],['profiles','Perfis de origem'],['automation','Automação'],['settings','Configurações']
@@ -364,20 +364,121 @@ setInterval(()=>{if(!document.hidden&&tab==='radar'&&!busy&&(radar.busy||Date.no
 </script>
 
 <style>
+#campaigns[hidden]{display:none!important}.campaign-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}.campaign-grid .card{min-width:0}.campaign-grid h2{font-size:18px}.campaign-kpi{display:block;font-size:25px;margin-bottom:8px}.campaign-preview{width:100%;max-height:420px;background:#090f17;border-radius:12px}.campaign-preview[hidden]{display:none}.campaign-reference,.campaign-line{padding:10px 0;border-bottom:1px solid #344557}.campaign-reference small,.campaign-line small{display:block;margin:5px 0}#campaigns label{display:block;margin:9px 0}#campaigns textarea{display:block;width:100%;min-height:80px}#campaigns details{padding:10px 0}#campaigns button{margin:4px 2px}#campaigns input,#campaigns select{max-width:100%}@media(max-width:1150px){.campaign-grid{grid-template-columns:1fr}}
 nav{overflow:auto;gap:2px;padding:18px 14px;scrollbar-width:thin}nav strong{display:flex;align-items:center;gap:10px;font-size:18px;letter-spacing:-.6px;color:#f5f8fd;padding:6px 6px 15px}nav small{padding:14px 10px 5px;color:#8ea5b9;font-weight:bold;letter-spacing:1.3px}nav button.secondary{padding:10px 12px;font-size:14px;font-weight:500;border-radius:8px}nav button.secondary.active{color:#b4ee7f;background:#21372f!important;outline:none;box-shadow:inset 3px 0 #b4ee7f}#pro[hidden],#studio[hidden]{display:none!important}#toast{z-index:12}
 @media(max-width:1050px){nav{position:sticky;top:0;padding:7px;scrollbar-width:thin}nav strong{display:none}html{scroll-padding-top:70px}}
 </style><script>
 const studio=el('div');studio.id='studio';const proPanel=$('#pro');
 for(const node of [...main.children])if(node.id!=='toast' && node!==proPanel && !['SCRIPT','STYLE'].includes(node.tagName))studio.append(node)
 main.append(proPanel,studio)
+const campaignsPanel=el('section',undefined,'card');campaignsPanel.id='campaigns';campaignsPanel.hidden=true;main.append(campaignsPanel);
+let campaignData={},campaignOrgs=[],campaignChannels=[],campaignBusy=false;
+const cAction=(cmd,fields={})=>api({action:'campaign',cmd,...fields});
+const cTime=t=>new Date(t*1000).toLocaleString('pt-BR',{timeZone:'America/Sao_Paulo',dateStyle:'short',timeStyle:'short'});
+function cButton(label,fn,secondary=false){
+ const b=el('button',label,secondary?'secondary':undefined);b.type='button';
+ b.onclick=async()=>{if(campaignBusy)return;campaignBusy=true;b.disabled=true;try{await fn()}catch(e){toast(e.message)}finally{campaignBusy=false;b.disabled=false}};
+ return b;
+}
+function cField(label,node){let f=el('label',label);f.append(node);return f}
+function cSelect(values,selected=''){let s=el('select');for(const [v,n] of values){let o=el('option',n);o.value=v;if(String(v)===String(selected))o.selected=true;s.append(o)}return s}
+function cInput(type,value='',placeholder=''){let i=el('input');i.type=type;i.value=value;i.placeholder=placeholder;return i}
+function cCheck(label){let i=cInput('checkbox');let l=el('label');l.append(i,document.createTextNode(' '+label));return [l,i]}
+function cLink(title,url){let a=el('a',title,'button secondary');try{let u=new URL(url);if(u.protocol!=='https:')return el('span',title);a.href=u.href;a.target='_blank';a.rel='noopener noreferrer'}catch{return el('span',title)}return a}
+async function cReload(){
+ const r=await fetch('/api/campaign',{headers:{'X-Token':token}});let d=await r.json();if(!r.ok)throw Error(d.error||'Campanhas indisponíveis');
+ campaignData=d;renderCampaigns();
+}
+function renderCampaigns(){
+ let d=campaignData,settings=d.settings||{},profiles=d.profiles||[],rows=d.queue||[];
+ campaignsPanel.replaceChildren();
+ let title=el('div',undefined,'row');title.append(el('h1','Central TikTok'),cButton('Atualizar',cReload,true),cLink('Abrir Buffer','https://publish.buffer.com/'));campaignsPanel.append(title,el('p','Três perfis independentes · Meta de 1.000 seguidores por perfil · Agendamento com revisão e direitos de uso.'));
+ let connection=el('div',undefined,'card');connection.append(el('h2','1. Conectar Buffer'),el('p',d.has_key?'Chave configurada localmente (não exibida).':'Crie a conta grátis no Buffer, conecte os três TikToks e gere uma chave em Settings → API. Não envie a chave pelo chat.'));
+ let k=cInput('password','','Chave da API Buffer');k.autocomplete='off';
+ let kr=el('div',undefined,'row');kr.append(k,cButton('Verificar e guardar',async()=>{
+  const val=k.value.trim();if(!val)throw Error('Informe a chave API.');
+  try{let r=await cAction('key',{key:val});campaignOrgs=r.organizations||[];campaignChannels=[];toast(r.message);await cReload()}finally{k.value=''}
+ }),cLink('Configurar API','https://developers.buffer.com/guides/authentication.html'));connection.append(kr);
+ if(d.has_key){
+  const org=cSelect([['','Selecione a organização'],...campaignOrgs.map(x=>[x.id,x.name||x.id]),...(settings.organization_id&&!campaignOrgs.some(x=>x.id===settings.organization_id)?[[settings.organization_id,'Organização vinculada']]:[])],settings.organization_id||'');
+  const or=el('div',undefined,'row');or.append(org,cButton('Buscar organizações',async()=>{let r=await cAction('organizations');campaignOrgs=r.organizations||[];renderCampaigns()},true),cButton('Selecionar organização',async()=>{if(!org.value)throw Error('Selecione uma organização.');let r=await cAction('organization',{organization_id:org.value});campaignChannels=r.channels||[];toast(r.message);await cReload()},true));
+  connection.append(or);
+  if(settings.organization_id)connection.append(cButton('Carregar canais TikTok',async()=>{let r=await cAction('channels');campaignChannels=r.channels||[];renderCampaigns()},true));
+ }
+ campaignsPanel.append(connection);
+ let cards=el('div',undefined,'campaign-grid');
+ for(const p of profiles){
+  let box=el('article',undefined,'card');box.append(el('h2',p.name),el('p',p.buffer_channel_id?(p.handle||p.buffer_channel_id)+(p.paused?' · Pausado':' · Ativo'):'Sem destino conectado'));
+  let count=el('strong',p.followers==null?'— / '+p.target:Number(p.followers).toLocaleString('pt-BR')+' / '+p.target,'campaign-kpi');let progress=el('progress');progress.max=p.target;progress.value=p.followers==null?0:Math.min(p.target,p.followers);
+  box.append(count,progress,el('small',p.followers==null?'Sem observação de seguidores':('Registro manual · '+cTime(p.followers_at)+(p.target_reached?' · Meta atingida: verificar elegibilidade Shop':''))));
+  const f=cInput('number',p.followers==null?'':String(p.followers),'Seguidores atuais');f.min='0';f.step='1';
+  let fr=el('div',undefined,'row');fr.append(f,cButton('Registrar',async()=>{if(!f.value||!Number.isInteger(Number(f.value))||Number(f.value)<0)throw Error('Informe o total atual de seguidores.');let r=await cAction('followers',{profile_id:p.id,followers:Number(f.value)});toast(r.message);await cReload()},true));box.append(fr);
+  let ch=cSelect([['','Sem canal'],...campaignChannels.map(x=>[x.id,[x.name||x.displayName||x.id,x.isDisconnected?'Desconectado':'',x.isLocked?'Bloqueado':''].filter(Boolean).join(' · ')]),...(p.buffer_channel_id&&!campaignChannels.some(x=>x.id===p.buffer_channel_id)?[[p.buffer_channel_id,p.handle||p.buffer_channel_id]]:[])],p.buffer_channel_id||'');
+  let br=el('div',undefined,'row');br.append(ch,cButton('Vincular',async()=>{const label=ch.options[ch.selectedIndex]?.textContent||'Sem canal';if(!confirm('Vincular '+p.name+' a '+label+'? Confira o perfil real no Buffer.'))return;let r=await cAction('bind',{profile_id:p.id,channel_id:ch.value,confirmed:true});toast(r.message);await cReload()},true));box.append(cField('Canal de destino',br));
+  let limit=cSelect([[4,'4 vídeos/dia'],[5,'5 vídeos/dia'],[6,'6 vídeos/dia']],p.daily_limit);
+  let pr=el('div',undefined,'row');pr.append(limit,cButton('Salvar limite',async()=>{let r=await cAction('profile',{profile_id:p.id,paused:p.paused,daily_limit:Number(limit.value)});toast(r.message);await cReload()},true),cButton(p.paused?'Ativar perfil':'Pausar perfil',async()=>{if(!p.paused||confirm('Ativar '+p.name+' para a fila aprovada?')){let r=await cAction('profile',{profile_id:p.id,paused:!p.paused,daily_limit:Number(limit.value)});toast(r.message);await cReload()}},!p.paused));box.append(pr);
+  let mine=rows.filter(x=>x.profile_id===p.id);box.append(el('small',mine.filter(x=>x.status==='queued').length+' na fila · '+mine.filter(x=>x.status==='scheduled').length+' aceitos como agendamento · '+mine.filter(x=>x.status==='needs_review').length+' a conferir'));cards.append(box);
+ }
+ campaignsPanel.append(cards);
+ let radar=el('div',undefined,'card');radar.append(el('h2','2. Radar dos três nichos'),el('p','Busca de referências no YouTube Data API. Nenhuma referência dá autorização automática para recortar ou repostar. O radar diário roda a partir das 07h (Brasília) com o programa aberto.'));
+ radar.append(cButton(settings.radar_enabled?'Desativar radar diário':'Ativar radar diário',async()=>{let r=await cAction('radar_enabled',{enabled:!settings.radar_enabled});toast(r.message);await cReload()},true));
+ if(!d.has_youtube_key)radar.append(el('p','Configure a chave YouTube no menu Radar de tendências. O radar não baixa vídeos.'));
+ for(const p of profiles){
+  let detail=el('details');detail.append(el('summary',p.name));
+  let rr=d.radar?.[p.slug]||{},terms=rr.plan?.terms||[];
+  if(terms.length)detail.append(el('p','Buscas: '+terms.join(' · ')));
+  detail.append(cButton('Pesquisar referências',async()=>{await cAction('radar',{profile_id:p.slug});await cReload();toast('Pesquisa salva. Abra o nicho para revisar.')},true),cLink('Creative Center','https://ads.tiktok.com/business/creativecenter/'),cLink('Google Trends','https://trends.google.com.br/trends/'));
+  if(rr.status)detail.append(el('p','Última consulta: '+rr.status+(rr.checked_at?' · '+cTime(rr.checked_at):'')));
+  for(let w of (rr.warnings||[]).slice(0,5))detail.append(el('small',String(w)));
+  const candidates=rr.candidates?.length?rr.candidates:rr.previous_candidates||[];
+  for(const x of candidates.slice(0,12)){let b=el('div',undefined,'campaign-reference');b.append(cLink(x.title||'Referência',x.url),el('small',(x.channel_title||'')+' · '+(x.view_count==null?'sem visualizações informadas':Number(x.view_count).toLocaleString('pt-BR')+' visualizações')+' · Reuso não verificado'));detail.append(b)}
+  if(!candidates.length)detail.append(el('p','Nenhuma referência disponível ainda.'));
+  radar.append(detail);
+ }
+ campaignsPanel.append(radar);
+ let send=el('div',undefined,'card');send.append(el('h2','3. Preparar um vídeo'),el('p','Selecione um corte aprovado, confira o vídeo completo, a descrição, o nicho e os direitos. Horário de Brasília. Não há envio imediato.'));
+ let pd=cSelect([['','Escolher perfil'],...profiles.filter(p=>p.buffer_channel_id&&!p.paused).map(p=>[p.id,p.name+' · '+(p.handle||p.buffer_channel_id)])]);
+ let cd=cSelect([['','Escolher corte aprovado'],...(state.clips||[]).filter(x=>x.status==='aprovado').map(x=>[x.id,'#'+x.id+' · '+x.title])]);let preview=el('video');preview.controls=true;preview.preload='metadata';preview.className='campaign-preview';preview.hidden=true;
+ const caption=el('textarea');caption.placeholder='Escreva a legenda e hashtags';caption.maxLength=2200;
+ cd.onchange=()=>{preview.hidden=!cd.value;if(cd.value){preview.src='/video/'+cd.value;const clip=(state.clips||[]).find(x=>String(x.id)===cd.value);if(clip&&!caption.value)caption.value=clip.title||''}else{preview.removeAttribute('src');preview.load()}};
+ let src=cSelect([['','Selecione a autorização'],['owned','Conteúdo próprio'],['licensed','Licença válida'],['authorized','Permissão expressa'],['public_domain','Domínio público verificado']]);
+ let ev=el('textarea');ev.placeholder='Referência da autorização/licença, autoria e condições de reutilização';ev.maxLength=4000;let date=cInput('datetime-local',new Date(Date.now()+3600000-10800000).toISOString().slice(0,16));
+ let [aiLabel,ai]=cCheck('Conteúdo gerado por IA (rotular quando aplicável)');let [adLabel,ad]=cCheck('Parceria comercial / publicidade de terceiros');let [okLabel,ok]=cCheck('Revisei o vídeo, legenda, destino, horário e tenho direitos para publicá-lo.');
+ let inputs=el('div',undefined,'grid');inputs.append(cField('Perfil',pd),cField('Corte aprovado',cd),cField('Data e hora (Brasília)',date),cField('Direitos',src));send.append(inputs,preview,cField('Legenda',caption),cField('Comprovação dos direitos',ev),aiLabel,adLabel,okLabel);
+ send.append(cButton('Salvar na fila aprovada',async()=>{
+  let p=profiles.find(x=>String(x.id)===pd.value);if(!p||!cd.value||!date.value||!src.value||!ev.value.trim()||!ok.checked)throw Error('Preencha todos os campos e confirme a revisão.');
+  let t=Math.floor(Date.parse(date.value+'-03:00')/1000);if(!Number.isFinite(t))throw Error('Horário inválido.');
+  if(!confirm('Agendar no perfil '+p.name+' ('+(p.handle||p.buffer_channel_id)+') em '+cTime(t)+'?'))return;
+  let r=await cAction('enqueue',{profile_id:p.id,channel_id:p.buffer_channel_id,clip_id:Number(cd.value),scheduled_at:t,rights:src.value,rights_evidence:ev.value.trim(),caption:caption.value,approved:true,is_ai_generated:ai.checked,is_branded_content:ad.checked});toast(r.message);await cReload();
+ }));
+ campaignsPanel.append(send);
+ let queue=el('div',undefined,'card');queue.append(el('h2','4. Fila de publicação'),el('p',settings.enabled?'Envio automático da fila revisada ATIVO.':'Envio automático PAUSADO. Nenhuma publicação local será enviada ao Buffer.'));
+ queue.append(cButton(settings.enabled?'Pausar envio automático':'Ativar envio automático',async()=>{if(!settings.enabled&&!confirm('Autorizar o envio dos itens aprovados para os horários futuros no Buffer?'))return;let r=await cAction('enabled',{enabled:!settings.enabled,confirmed:true});toast(r.message);await cReload()},settings.enabled));
+ queue.append(el('p','Pausar o Cortes Studio não cancela o que já está programado na nuvem. Status agendado não é confirmação de publicação. Limite local: 10 agendamentos pendentes por canal; confira a fila externa também.'));
+ const labels={queued:'Na fila aprovada',processing:'Enviando',scheduled:'Agendado no Buffer',failed:'Falhou — revisão',needs_review:'Conferir no Buffer',cancelled:'Cancelado'};
+ for(let x of rows.slice(0,150)){
+  let p=profiles.find(v=>v.id===x.profile_id),line=el('div',undefined,'campaign-line');
+  line.append(el('strong',(p?.name||'Perfil')+' · Corte #'+(x.clip_id||'—')),el('small',cTime(x.scheduled_at)+' · '+(labels[x.status]||x.status)+(x.remote_status?' · Buffer: '+x.remote_status:'')));
+  if(x.error)line.append(el('p',x.error));
+  if(x.status==='queued')line.append(cButton('Cancelar localmente',async()=>{let r=await cAction('cancel',{id:x.id});toast(r.message);await cReload()},true));
+  if(x.remote_id)line.append(cButton('Consultar Buffer',async()=>{let r=await cAction('status',{id:x.id});toast(r.message);await cReload()},true));
+  queue.append(line);
+ }
+ if(!rows.length)queue.append(el('p','Fila vazia. Prepare o primeiro corte aprovado.'));
+ campaignsPanel.append(queue,el('p','Primeiro teste: um vídeo próprio por perfil, com horário futuro. Música nativa, efeitos e marcação de produtos TikTok Shop exigem conferência separada.'));
+}
+
+
 window.proGo=async key=>{
  const target=studioTargets[key];
- studio.hidden=!target;proPanel.hidden=!!target;
+ const isCampaign=key==='campaigns';campaignsPanel.hidden=!isCampaign;studio.hidden=!target;proPanel.hidden=!!target||isCampaign;
  for(const b of nav.querySelectorAll('button')){
   const current=b.dataset.tab===key;b.classList.toggle('active',current);
   if(current){b.setAttribute('aria-current','page');if(innerWidth<=1050)nav.scrollLeft=b.offsetLeft-18}else b.removeAttribute('aria-current')
  }
- if(target){
+ if(isCampaign){
+  openPro(null);window.scrollTo(0,0);try{await cReload()}catch(e){toast(e.message)}
+ }else if(target){
   openPro(null);if(target.tagName==='DETAILS')target.open=true;
   if(key==='library')window.scrollTo(0,0);else target.scrollIntoView({block:'start'})
  }else{
