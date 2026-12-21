@@ -11,7 +11,7 @@ for name in ('entrada','saida'): (ROOT/name).mkdir(exist_ok=True)
 TOKEN=secrets.token_urlsafe(32)
 STOP=threading.Event(); WAKE=threading.Event(); MODEL=None; MODEL_NAME=None
 PROGRESS={}; PROGRESS_LOCK=threading.RLock(); CONFIG_LOCK=threading.RLock(); UPDATE_REQUEST=threading.Event()
-VERSION='0.11.0'
+VERSION='0.11.1'
 CFG=ROOT/'config.json'
 DEFAULT={'channel_id':'UCnYjd7cPNluC7Hi9AZrBNMw','monitor':False,'paused':False,'poll_minutes':30,'max_sources_per_day':1,'clips_per_video':3,'model':'small','max_source_minutes':30,'source_credit':'LOUD Coringa · @LOUDCoringa','permission':'Autorização informada pelo usuário; condições não verificadas pelo aplicativo.'}
 if not CFG.exists(): CFG.write_text(json.dumps(DEFAULT,ensure_ascii=False,indent=2),encoding='utf-8')
@@ -202,8 +202,12 @@ def config():
  return c
 def profile(pid=None):
  c=config();return next((p for p in c['profiles'] if p['id']==(pid or c['active_profile'])),c['profiles'][0])
+class _ClosingConnection(sqlite3.Connection):
+ def __exit__(self,*exc):
+  try:return super().__exit__(*exc)
+  finally:self.close()
 def db():
- c=sqlite3.connect(DATA/'fila.sqlite',timeout=30); c.row_factory=sqlite3.Row; return c
+ c=sqlite3.connect(DATA/'fila.sqlite',timeout=30,factory=_ClosingConnection); c.row_factory=sqlite3.Row; return c
 def init():
  with db() as c:
   c.executescript('CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, source TEXT UNIQUE, title TEXT, status TEXT, error TEXT DEFAULT "", created TEXT DEFAULT CURRENT_TIMESTAMP, started TEXT); CREATE TABLE IF NOT EXISTS clips(id INTEGER PRIMARY KEY, job INTEGER, file TEXT UNIQUE, title TEXT, start REAL, end REAL, status TEXT DEFAULT "revisao"); CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, time TEXT DEFAULT CURRENT_TIMESTAMP, role TEXT, message TEXT);')
@@ -1061,6 +1065,34 @@ def _profiles():
    else:OAUTH['accounts']={}
   return OAUTH['accounts']
 
+def _local_secrets():
+ # This separate vault keeps API keys out of config.json, SQLite and browser state.
+ with _SOC_LOCK:
+  if 'local_secrets' not in OAUTH:
+   path=DATA/'credentials.dpapi'
+   if os.name=='nt' and path.is_file():
+    try:OAUTH['local_secrets']=json.loads(_vault(path.read_bytes(),False))
+    except Exception:raise ValueError('Cofre de credenciais inacessível. Use a conta Windows original.') from None
+   else:OAUTH['local_secrets']={}
+  return OAUTH['local_secrets']
+
+def _secret(key):
+ with _SOC_LOCK:return _local_secrets().get(key) or os.getenv(key,'')
+
+def _save_secrets(values):
+ with _SOC_LOCK:
+  new={k:v for k,v in {**_local_secrets(),**values}.items() if v}
+  if os.name=='nt':
+   dst=DATA/'credentials.dpapi';stage=dst.with_suffix('.tmp')
+   stage.write_bytes(_vault(json.dumps(new).encode(),True));stage.replace(dst)
+  OAUTH['local_secrets']=new
+
+def _credential_text(value):
+ value=str(value or '').strip()
+ if not value or len(value)>8192 or any(ch.isspace() for ch in value):
+  raise ValueError('Preencha a credencial sem espaços.')
+ return value
+
 def _save_social():
  if os.name=='nt':
   dst=DATA/'social.dpapi';stage=dst.with_suffix('.tmp')
@@ -1078,9 +1110,10 @@ def social_accounts():
   for aid,entry in _profiles().items():
    row={k:entry[k] for k in ('id','name','network','status','permissions','last_sync','can_upload','avatar') if k in entry}
    if entry.get('env'):
-    token=os.getenv(entry['env'],'')
+    token=_secret(entry['env'])
     if not token or entry.get('digest')!=hashlib.sha256(token.encode()).hexdigest():row['status']='renovar'
    elif entry.get('expires',0)<=time.time() and not entry.get('refresh'):row['status']='renovar'
+   if entry['network']=='tiktok' and 'scopes' in entry:row['can_upload']='video.upload' in entry['scopes']
    items.append(row)
   return items
 
@@ -1102,7 +1135,9 @@ def _social_json(*args,**kwargs):
  except ValueError as e:
   if type(e) is ValueError:raise
   raise ValueError('Resposta inválida da rede social.') from None
- if not isinstance(result,dict) or result.get('error',{}).get('code','ok')!='ok':raise ValueError('A rede recusou a operação. Confira a autorização e a cota.')
+ if not isinstance(result,dict):raise ValueError('Resposta inválida da rede social.')
+ error=result.get('error')
+ if error and (not isinstance(error,dict) or error.get('code')!='ok'):raise ValueError('A rede recusou a operação. Confira a autorização e a cota.')
  return result
 
 def _connect(network,uid,name,permission,avatar='',**private):
@@ -1135,23 +1170,67 @@ def auth_finish(query):
  sn=channel['snippet']
  return _connect('youtube',channel['id'],sn['title'],' '.join(s.split('/')[-1] for s in data.get('scope','').split()) or 'Canal identificado',sn.get('thumbnails',{}).get('default',{}).get('url',''),access=token,refresh=data.get('refresh_token'),expires=time.time()+int(data['expires_in'])-60)
 
+TIKTOK_REDIRECT='http://127.0.0.1:8765/oauth/tiktok'
+_TIKTOK_SCOPES=('user.info.basic','video.upload','video.list')
+
+def tiktok_auth_start(body):
+ key=_credential_text(body.get('client_key'));secret=_credential_text(body.get('client_secret'))
+ scopes=['user.info.basic']
+ if body.get('upload',True):scopes.append('video.upload')
+ if body.get('metrics',True):scopes.append('video.list')
+ state=secrets.token_urlsafe(32);verifier=secrets.token_urlsafe(64)
+ with _SOC_LOCK:
+  OAUTH['tiktok_pending']=dict(state=state,verifier=verifier,key=key,secret=secret,deadline=time.monotonic()+600)
+ return {'url':'https://www.tiktok.com/v2/auth/authorize/?'+urllib.parse.urlencode(dict(client_key=key,response_type='code',scope=','.join(scopes),redirect_uri=TIKTOK_REDIRECT,state=state,code_challenge=hashlib.sha256(verifier.encode()).hexdigest(),code_challenge_method='S256'))}
+
+def _tiktok_token(key,secret,**form):
+ r=_social_http('POST',_TT+'oauth/token/',safe=True,data=dict(client_key=key,client_secret=secret,**form))
+ try:
+  data=r.json()
+  if not isinstance(data,dict) or data.get('error') or not data.get('access_token') or int(data['expires_in'])<=0:raise ValueError()
+  return data
+ except (ValueError,KeyError,TypeError):raise _Denied('TikTok não autorizou a sessão. Confira o aplicativo, escopos e URI de retorno.') from None
+
+def tiktok_auth_finish(query):
+ with _SOC_LOCK:
+  pending=OAUTH.get('tiktok_pending')
+  if not pending or pending['deadline']<time.monotonic() or not secrets.compare_digest(query.get('state',[''])[0],pending['state']):raise ValueError('Sessão inválida ou expirada.')
+  OAUTH.pop('tiktok_pending')
+ if query.get('error') or not query.get('code'):raise ValueError('Autorização cancelada ou recusada.')
+ data=_tiktok_token(pending['key'],pending['secret'],grant_type='authorization_code',redirect_uri=TIKTOK_REDIRECT,code=query['code'][0],code_verifier=pending['verifier'])
+ granted=set(data.get('scope','').split(','))
+ if 'user.info.basic' not in granted:raise ValueError('Permissão de identificação não autorizada.')
+ user=_social_json('GET',_TT+'user/info/',data['access_token'],params={'fields':'open_id,display_name,avatar_url'})['data']['user']
+ if data.get('open_id') and data['open_id']!=user['open_id']:raise _Denied('A conta retornada não corresponde à autorização.')
+ scopes=sorted(granted.intersection(_TIKTOK_SCOPES))
+ return _connect('tiktok',user['open_id'],user['display_name'],'Escopos: '+', '.join(scopes),user.get('avatar_url'),access=data['access_token'],refresh=data.get('refresh_token'),expires=time.time()+int(data['expires_in'])-60,client_key=pending['key'],client_secret=pending['secret'],scopes=scopes)
+
 def _credential(aid):
  with _SOC_LOCK:
   a=_profiles().get(aid)
   if not a or a['status']!='conectada':raise ValueError('Reconecte esta conta em Contas conectadas.')
   a=dict(a)
  if a.get('env'):
-  token=os.getenv(a['env'],'')
+  token=_secret(a['env'])
   if not token or a['digest']!=hashlib.sha256(token.encode()).hexdigest():raise ValueError('Sincronize os tokens locais para confirmar a conta de destino.')
   return a,token
  if a['expires']<=time.time():
-  if not a.get('refresh'):raise _Denied('Reconecte o canal no Google.')
-  try:data=_google_token(grant_type='refresh_token',refresh_token=a['refresh'])
-  except SocialRetry:raise
-  except ValueError:raise _Denied('Reconecte o canal no Google.') from None
+  if not a.get('refresh'):raise _Denied('Reconecte a conta.')
+  # Serialize refresh: TikTok rotates refresh tokens, so two simultaneous exchanges are unsafe.
   with _SOC_LOCK:
    if _profiles().get(aid)!=a:raise SocialRetry('A conexão mudou. Aguarde uma nova tentativa.')
-   a.update(access=data['access_token'],expires=time.time()+int(data['expires_in'])-60)
+   try:
+    if a['network']=='tiktok':
+     data=_tiktok_token(a['client_key'],a['client_secret'],grant_type='refresh_token',refresh_token=a['refresh'])
+     if data.get('open_id') and data['open_id']!=a['uid']:raise _Denied('A conta retornada não corresponde à autorização.')
+     if 'scope' in data:
+      a['scopes']=sorted(set(data['scope'].split(',')).intersection(_TIKTOK_SCOPES))
+      a['permissions']='Escopos: '+', '.join(a['scopes'])
+    elif a['network']=='youtube':data=_google_token(grant_type='refresh_token',refresh_token=a['refresh'])
+    else:raise _Denied('Reconecte a conta.')
+   except SocialRetry:raise
+   except ValueError:raise _Denied('Reconecte a conta em Contas conectadas.') from None
+   a.update(access=data['access_token'],refresh=data.get('refresh_token') or a['refresh'],expires=time.time()+int(data['expires_in'])-60)
    _profiles()[aid]=a;_save_social()
  return a,a['access']
 
@@ -1174,15 +1253,28 @@ def _discover(env,token):
 def social_action(body):
  cmd=body['cmd']
  if cmd=='auth':return auth_start()
+ if cmd=='tiktok_auth':return tiktok_auth_start(body)
+ if cmd=='add_token':
+  network=body.get('network')
+  prefix={'instagram':'CORTES_IG_TOKEN','facebook':'CORTES_FB_TOKEN','tiktok':'CORTES_TIKTOK_TOKEN'}.get(network)
+  if not prefix:raise ValueError('Rede inválida.')
+  slot=int(body.get('slot',1))
+  if not 1<=slot<=20:raise ValueError('Escolha um número de conta entre 1 e 20.')
+  key=prefix+('' if slot==1 else '_'+str(slot));token=_credential_text(body.get('token'))
+  # Validate the actual account before retaining the token. Do not return any private fields.
+  _discover(key,token);_save_secrets({key:token})
+  return {'message':'Perfil identificado. A publicação e as métricas dependem dos escopos autorizados.'}
  if cmd=='disconnect':
   with _SOC_LOCK:
-   _profiles().pop(body['id'],None);_save_social()
+   old=_profiles().pop(body['id'],None)
+   if old and old.get('env') in _local_secrets() and not any(a.get('env')==old['env'] for a in _profiles().values()):_save_secrets({old['env']:None})
+   _save_social()
   return {'message':'Conexão local removida. Para revogar o acesso, use a própria rede.'}
  if cmd!='sync':raise ValueError('Comando inválido.')
  count=0;errors=[]
- for key in sorted(os.environ):
-  if not re.fullmatch(r'CORTES_(?:IG|FB|TIKTOK)_TOKEN(?:_(?:[2-9]|1[0-9]|20))?',key) or not os.getenv(key):continue
-  try:_discover(key,os.environ[key]);count+=1
+ for key in sorted(set(os.environ)|set(_local_secrets())):
+  if not re.fullmatch(r'CORTES_(?:IG|FB|TIKTOK)_TOKEN(?:_(?:[2-9]|1[0-9]|20))?',key) or not _secret(key):continue
+  try:_discover(key,_secret(key));count+=1
   except Exception:
    errors.append(key)
    with _SOC_LOCK:
@@ -1231,6 +1323,7 @@ def social_publish(a,token,clip_id,caption,when_epoch,options):
   vid=data['id'];native=data.get('status',{}).get('publishAt')
   return dict(remote_id=vid,status='nativo' if native else ('processando' if public else 'enviado'),url='https://youtu.be/'+vid)
  if net=='tiktok':
+  if 'scopes' in a and 'video.upload' not in a['scopes']:raise ValueError('Autorize video.upload antes de enviar rascunhos ao TikTok.')
   chunk=min(size,10*1024*1024);count=size//chunk
   r=_social_json('POST',_TT+'post/publish/inbox/video/init/',token,json={'source_info':dict(source='FILE_UPLOAD',video_size=size,chunk_size=chunk,total_chunk_count=count)})['data']
   url=_session_url(r['upload_url'],'tiktokapis.com','tiktok.com')
@@ -1411,6 +1504,7 @@ def _dist_occupied(c,key,exclude=-1):
 def _dist_account(accounts,key):
  a=accounts.get(key)
  if not a or a['status']!='conectada' or a['network'] not in _DIST_SLOTS:raise ValueError('Conecte ou renove a conta de destino.')
+ if a['network']=='tiktok' and a.get('can_upload') is False:raise ValueError('Autorize video.upload para programar rascunhos TikTok.')
  return a
 
 def _dist_clip(c,cid):
@@ -1788,11 +1882,12 @@ _RADAR_RIGHTS=threading.RLock()
 _RADAR_LINKS={
  'Google Trends':'https://trends.google.com/trending?geo=BR',
  'YouTube':'https://www.youtube.com/gaming',
+ 'YouTube ao vivo':'https://www.youtube.com/live',
  'Twitch':'https://www.twitch.tv/directory',
  'Kick':'https://kick.com/browse',
  'TikTok':'https://ads.tiktok.com/business/creativecenter/inspiration/popular/hashtag/pc/en',
  'Instagram':'https://www.instagram.com/explore/'}
-_RADAR_ENV={'YouTube':['CORTES_YOUTUBE_API_KEY'],'Twitch':['CORTES_TWITCH_CLIENT_ID','CORTES_TWITCH_TOKEN'],'Kick':['CORTES_KICK_TOKEN']}
+_RADAR_ENV={'YouTube':['CORTES_YOUTUBE_API_KEY'],'YouTube ao vivo':['CORTES_YOUTUBE_API_KEY'],'Twitch':['CORTES_TWITCH_CLIENT_ID','CORTES_TWITCH_TOKEN'],'Kick':['CORTES_KICK_TOKEN']}
 
 def radar_init():
  with db() as c:
@@ -1826,13 +1921,13 @@ def _radar_get(url,params=None,headers=None,xml=False):
   return json.loads(data)
 
 def _radar_yt(**params):
- return _radar_get('https://www.googleapis.com/youtube/v3/videos',params,{'X-Goog-Api-Key':os.environ['CORTES_YOUTUBE_API_KEY']})['items']
+ return _radar_get('https://www.googleapis.com/youtube/v3/videos',params,{'X-Goog-Api-Key':_secret('CORTES_YOUTUBE_API_KEY')})['items']
 
 def _radar_samples(provider):
  from collections import Counter
  def put(kind,name,url,n,metric,reason,category='',country='',language='',image=''):
   if name and n>=0:
-   yield dict(kind=kind,name=str(name)[:150],platform=provider,url=url,value=int(n),metric=metric,reason=reason,category=str(category)[:70],country=country,language=str(language)[:8],image=image)
+   yield dict(kind=kind,name=str(name)[:150],platform='YouTube' if provider=='YouTube ao vivo' else provider,url=url,value=int(n),metric=metric,reason=reason,category=str(category)[:70],country=country,language=str(language)[:8],image=image)
  if provider=='Google Trends':
   tree=_radar_get('https://trends.google.com/trending/rss',{'geo':'BR'},xml=True)
   for item in tree.findall('./channel/item')[:30]:
@@ -1842,6 +1937,18 @@ def _radar_samples(provider):
    if not m:continue
    n=float(m[1].replace(',',''))*{'':1,'K':1000,'M':1000000}[m[2]]
    yield from put('Assuntos',name,'https://trends.google.com/trends/explore?geo=BR&q='+urllib.parse.quote(name,safe=''),n,'buscas aprox.','Volume aproximado do feed Em alta, Brasil.','Pesquisa','BR')
+ elif provider=='YouTube ao vivo':
+  found=_radar_get('https://www.googleapis.com/youtube/v3/search',{'part':'snippet','type':'video','eventType':'live','videoCategoryId':'20','regionCode':'BR','relevanceLanguage':'pt','maxResults':50},{'X-Goog-Api-Key':_secret('CORTES_YOUTUBE_API_KEY')}).get('items',[])
+  ids=list(dict.fromkeys(x.get('id',{}).get('videoId','') for x in found))
+  ids=[vid for vid in ids if re.fullmatch('[A-Za-z0-9_-]{11}',vid)]
+  if ids:
+   for row in _radar_yt(part='snippet,liveStreamingDetails',id=','.join(ids)):
+    sn=row.get('snippet',{});live=row.get('liveStreamingDetails',{});vid=row.get('id','');uid=sn.get('channelId','')
+    if vid not in ids or not re.fullmatch('UC[A-Za-z0-9_-]{22}',uid) or not str(live.get('concurrentViewers','')).isdigit() or live.get('actualEndTime'):continue
+    n=int(live['concurrentViewers']);lang=sn.get('defaultAudioLanguage') or sn.get('defaultLanguage') or ''
+    args=('Jogos','',lang)
+    yield from put('Streamers',sn.get('channelTitle'),'https://www.youtube.com/channel/'+uid,n,'simultâneos','Maior live observada do canal na amostra de jogos relevante ao Brasil; país não confirmado.',*args)
+    yield from put('Conteúdos',sn.get('title'),'https://www.youtube.com/watch?v='+vid,n,'simultâneos','Audiência pública simultânea desta live; amostra, não ranking global.',*args)
  elif provider=='YouTube':
   for row in _radar_yt(part='snippet,statistics,contentDetails',chart='mostPopular',regionCode='BR',videoCategoryId='20',maxResults=40):
    vid=row['id'];sn=row['snippet'];meta=row['statistics']
@@ -1857,9 +1964,9 @@ def _radar_samples(provider):
  else:
   twitch=provider=='Twitch'
   if twitch:
-   rows=_radar_get('https://api.twitch.tv/helix/streams',dict(language='pt',first=50),{'Client-Id':os.environ['CORTES_TWITCH_CLIENT_ID'],'Authorization':'Bearer '+os.environ['CORTES_TWITCH_TOKEN']})['data']
+   rows=_radar_get('https://api.twitch.tv/helix/streams',dict(language='pt',first=50),{'Client-Id':_secret('CORTES_TWITCH_CLIENT_ID'),'Authorization':'Bearer '+_secret('CORTES_TWITCH_TOKEN')})['data']
   else:
-   rows=_radar_get('https://api.kick.com/public/v2/livestreams',dict(language_code=['pt','pt-BR'],limit=300),{'Authorization':'Bearer '+os.environ['CORTES_KICK_TOKEN']})['data']
+   rows=_radar_get('https://api.kick.com/public/v2/livestreams',dict(language_code=['pt','pt-BR'],limit=300),{'Authorization':'Bearer '+_secret('CORTES_KICK_TOKEN')})['data']
   games=Counter()
   for row in sorted(rows,key=lambda x:int(x['viewer_count']),reverse=True)[:50]:
    slug=row.get('user_login','') if twitch else row.get('channel',{}).get('slug','')
@@ -1888,7 +1995,7 @@ def _radar_feed(channel):
   if item.findtext('{*}channelId')!=channel or not re.fullmatch('[A-Za-z0-9_-]{11}',vid):continue
   pub=int(dt.fromisoformat(item.findtext('{*}published').replace('Z','+00:00')).timestamp())
   found[vid]=[pub,item.findtext('{*}title','')[:180],None]
- if found and os.environ.get('CORTES_YOUTUBE_API_KEY'):
+ if found and _secret('CORTES_YOUTUBE_API_KEY'):
   for row in _radar_yt(part='contentDetails,snippet',id=','.join(found)):
    if row['id'] in found and row['snippet']['channelId']==channel:
     found[row['id']][2]=_radar_duration(row['contentDetails']['duration']) if row['snippet'].get('liveBroadcastContent')=='none' else 0
@@ -1909,8 +2016,8 @@ def _radar_scan(force=False):
     c.execute("INSERT OR REPLACE INTO radar_sources VALUES ('compact',?,?, '')",(now,now))
   for label in ['Google Trends',*_RADAR_ENV,*sorted(channels)]:
    if STOP.is_set():return
-   if not all(os.environ.get(k) for k in _RADAR_ENV.get(label,[])):continue
-   if now-checks.get(label,0)<(300 if force else max(interval,3600 if label in _RADAR_ENV else 0)):continue
+   if not all(_secret(k) for k in _RADAR_ENV.get(label,[])):continue
+   if now-checks.get(label,0)<(3600 if label=='YouTube ao vivo' else 300 if force else max(interval,1800 if label in _RADAR_ENV else 0)):continue
    try:
     if label in channels:
      entries=_radar_feed(label)
@@ -1926,12 +2033,13 @@ def _radar_scan(force=False):
      with db() as c:
       for k,p in points.items():
        c.execute('INSERT OR REPLACE INTO radar_points VALUES (?,?,?,?,?)',(label,k,now,p['value'],json.dumps(p,ensure_ascii=False)))
-     status_msg='Amostra pública parcial. Valores observados na janela.' if points else 'Sem resultados no recorte. Dados anteriores preservados.'
-    if label=='Kick' and points:status_msg='Até 50 lives por audiência entre as primeiras 300 em português, por início mais antigo.'
-    updated=now
+     status_msg=f'{len(points)} itens observados na amostra pública parcial.' if points else 'Consulta sem resultados. Dados anteriores preservados.'
+    if label=='Kick' and points:status_msg=f'{len(points)} itens: até 50 lives por audiência entre as primeiras 300 em português, por início mais antigo.'
+    updated=now if label in channels or points else 0
    except Exception as e:
     code=str(e) if re.fullmatch('HTTP [0-9]{3}',str(e)) else 'Confira internet e acesso'
-    status_msg=f'Consulta indisponível. {code}. Histórico preservado.';updated=0
+    detail={'HTTP 401':'token inválido ou expirado','HTTP 403':'chave, autorização ou cota recusada','HTTP 429':'limite de consultas atingido'}.get(code,'')
+    status_msg=f'Consulta indisponível. {code}'+(' · '+detail if detail else '')+'. Histórico preservado.';updated=0
    with db() as c:
     c.execute('INSERT INTO radar_sources VALUES(?,?,?,?) ON CONFLICT(label) DO UPDATE SET checked=excluded.checked,status=excluded.status,updated=CASE WHEN excluded.updated>0 THEN excluded.updated ELSE radar_sources.updated END',(label,now,updated,status_msg))
  finally:_RADAR_LOCK.release()
@@ -1955,7 +2063,7 @@ def _radar_rank(c,now):
    if change and change>0 and base>0 and p['kind'] in ('Vídeos','Streamers','Assuntos'):
     pct=round(100*(n-base)/base,1)
     rows['Oportunidades',p['platform']].append(dict(p,kind='Oportunidades',value=pct,metric='% de alta',reason=f"De {base} para {n} {p['metric']} em {(ts-first)/3600:.1f} h. Amostras pequenas oscilam."))
-  for group in rows.values():items.extend(sorted(group,key=lambda x:x['value'],reverse=True)[:10])
+  for group in rows.values():items.extend(sorted(group,key=lambda x:x['value'],reverse=True)[:50])
  return items
 
 @functools.lru_cache(maxsize=2)
@@ -1970,16 +2078,16 @@ def radar_state():
   for label,url in _RADAR_LINKS.items():
    status=checks.get(label,{}).get('status','Aguardando consulta')
    keys=_RADAR_ENV.get(label,[])
-   if not all(os.environ.get(k) for k in keys):status='Configurar no Windows · '+' e '.join(keys)
+   if not all(_secret(k) for k in keys):status='Configure as credenciais abaixo para consultar.'
    if label in ('TikTok','Instagram'):status='Consulta manual. Sem ranking global autorizado conectado.'
-   sources.append(dict(name=label,status=status,url=url,updated=checks.get(label,{}).get('updated',0)))
+   sources.append(dict(name=label,status=status,url=url,updated=checks.get(label,{}).get('updated',0),checked=checks.get(label,{}).get('checked',0)))
   for pid,channel in allowed.items():
    check=checks.get(channel,{})
    sources.append(dict(name=profiles[pid],status=check.get('status','Aguardando consulta'),url='https://www.youtube.com/channel/'+channel,updated=check.get('updated',0)))
    for r in c.execute('SELECT r.*,j.status,j.archived FROM radar_recordings r LEFT JOIN jobs j ON j.source=r.url WHERE channel=? ORDER BY published DESC LIMIT 15',(channel,)):
     videos.append(dict(url=r['url'],title=r['title'],creator=profiles[pid],date=time.strftime('%d/%m/%Y',time.gmtime(r['published']-10800)),duration=r['duration'],platform='YouTube',status='Arquivada' if r['archived'] else r['status'] or 'Verificar ao preparar',chat='A verificar'))
   items=_radar_cached(str(DATA),tuple((k,v['checked']) for k,v in sorted(checks.items())),int(time.time()/60))
- return dict(items=items,sources=sources,allowed=list(allowed),videos=videos,busy=_RADAR_LOCK.locked())
+ return dict(items=items,sources=sources,allowed=list(allowed),videos=videos,busy=_RADAR_LOCK.locked(),credentials={k:bool(_secret(k)) for keys in _RADAR_ENV.values() for k in keys})
 
 def _radar_queue(url,auto=False):
  with _RADAR_RIGHTS:
@@ -2026,10 +2134,21 @@ def radar_action(body):
    c.execute('INSERT OR REPLACE INTO radar_rights VALUES (?,?,?)',(pid,channel,int(time.time())))
   return {'message':'Canal autorizado. Atualize o radar para consultar o feed.'}
  if cmd=='queue':return _radar_queue(str(body['url']))
+ if cmd=='credentials':
+  provider=body.get('provider')
+  if provider not in ('YouTube','Twitch','Kick'):raise ValueError('Fonte inválida.')
+  keys=_RADAR_ENV[provider]
+  values={key:_credential_text(body.get(key)) for key in keys if body.get(key)}
+  if not values or not all(values.get(k) or _secret(k) for k in keys):raise ValueError('Preencha as credenciais exigidas pela fonte.')
+  _save_secrets(values)
+  with db() as c:
+   for label,required in _RADAR_ENV.items():
+    if any(k in values for k in required):c.execute('UPDATE radar_sources SET checked=0 WHERE label=?',(label,))
+  return {'message':'Credenciais guardadas localmente. Clique em Pesquisar agora para testar.'}
  if cmd=='refresh':
   if _RADAR_LOCK.locked():return {'message':'Consulta em andamento.'}
   threading.Thread(target=_radar_scan,args=(True,),daemon=True).start()
-  return {'message':'Consulta solicitada. Fontes consultadas nos últimos 5 min usam o cache.'}
+  return {'message':'Consulta solicitada. Fontes recentes usam cache (5 min; lives do YouTube, 60 min).'}
  raise ValueError('Ação de radar inválida.')
 
 class Handler(BaseHTTPRequestHandler):
@@ -2067,6 +2186,11 @@ class Handler(BaseHTTPRequestHandler):
  def do_GET(self):
   if self.headers.get('Host') not in ('127.0.0.1:8765','localhost:8765'):return self.send({'error':'Host inválido'},403)
   path=urllib.parse.urlparse(self.path).path
+  if path=='/oauth/tiktok':
+   try:
+    tiktok_auth_finish(urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query));self.send({'message':'TikTok conectado. Volte ao Cortes Studio e clique em Atualizar.'})
+   except Exception:self.send({'error':'Autorização TikTok não concluída. Confira a URI de retorno, o Sandbox e os escopos; inicie novamente.'},400)
+   return
   if path=='/oauth/google':
    try:
     auth_finish(urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query));self.send({'message':'YouTube conectado. Volte ao Cortes Studio.'})

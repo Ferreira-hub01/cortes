@@ -210,7 +210,7 @@ const field=(k,t,val,type='text',extra='')=>'<label>'+esc(t)+'<input id="p-'+k+'
 const link=(url,t)=>/^https:\/\//i.test(url)?'<a href="'+esc(url)+'" target="_blank" rel="noreferrer">'+esc(t)+'</a>':esc(t);
 const list=(items,fn,msg='Ainda sem dados para esta seleção.')=>items.length?items.map((x,i)=>'<div class="p-item">'+fn(x,i)+'</div>').join(''):empty(msg);
 const titles={overview:'Visão geral',radar:'Radar de tendências',streamers:'Streamers',distribution:'Central de distribuição',calendar:'Calendário',hours:'Melhores horários',growth:'Inteligência de crescimento',reports:'Relatórios',accounts:'Contas conectadas',automation:'Automação'};
-let tab='',data={},dist={},growth={},radar={},accounts=[],pubs=[],clips=[],seq=0,busy=false,plan=[],drag=null;
+let tab='',data={},dist={},growth={},radar={},accounts=[],pubs=[],clips=[],seq=0,busy=false,plan=[],drag=null,radarPollUntil=0;
 const account=id=>accounts.find(x=>x.id===id),name=id=>esc(account(id)?.name||id),unique=(rows,key)=>[...new Set(rows.map(r=>r[key]).filter(Boolean))];
 const filter=(key,title,rows,prop=key)=>select(key,title,[['','Todos'],...unique(rows,prop).map(k=>[k,prop==='account_id'?account(k)?.name||k:k])]);
 const filters=(rows,keys)=>rows.filter(r=>keys.every(k=>!v(k)||String(r[k])===v(k)));
@@ -227,14 +227,19 @@ function overview(){
  card('Streamers em alta',list((radar.items||[]).filter(x=>x.kind==='Streamers'&&x.window==='24h').slice(0,4),x=>link(x.url,x.name)+' · '+esc(x.platform)+'<br><small>'+fmt(x.value)+' '+esc(x.metric)+'</small>','Consulte as fontes do radar para obter dados das últimas 24 horas.')+'<br>'+btn('go','Abrir radar','radar'))+
  card('Operação local',tag(({manual:'Manual',semi:'Semiautomática',auto:'Avançada'})[data.automation?.mode]||'Manual')+'<p>'+accounts.filter(a=>a.status==='conectada').length+' contas conectadas · '+Object.keys(state.progress||{}).length+' registros de produção.</p>'+btn('go','Configurar','automation'))+'</div></div>'
 }
-function connections(){return card('Conexões e permissões','<div class="row">'+btn('auth','Conectar YouTube','',true)+btn('sync','Sincronizar contas')+'</div><br>'+list(accounts,(a,i)=>'<div class="p-line"><div><b>'+net(a.network)+' · '+esc(a.name)+'</b> '+tag(a.status,a.status!=='conectada')+'<br><small>'+esc(a.permissions)+' · '+date(a.last_sync)+'</small></div>'+btn('disconnect','Desconectar',i)+'</div>','Nenhuma conta conectada. Configure o acesso abaixo e sincronize.'))+
-card('Como conectar','<b>YouTube</b><p>Ative a API YouTube Data e salve o OAuth de computador em dados/google-desktop.json. Use o botão acima para escolher a conta e autorizar. Repita para cada canal.</p><b>Instagram e Facebook</b><p>Configure CORTES_FB_TOKEN com um token de Página autorizado ou CORTES_IG_TOKEN para Instagram profissional. Instagram via URL requer um link HTTPS acessível do MP4.</p><b>TikTok</b><p>Configure CORTES_TIKTOK_TOKEN com user.info.basic e video.upload. Para métricas, inclua video.list. O envio vai para a caixa de entrada e exige finalização no TikTok.</p><small>Use variáveis de ambiente privadas no Windows. Para mais contas, acrescente _2 até _20 ao nome da variável. Reinicie o programa e sincronize. Nunca cole tokens em campos de texto.</small>')}
+function connections(){
+ return card('Contas conectadas','<div class="row">'+btn('auth','Conectar YouTube','',true)+btn('sync','Sincronizar tokens locais')+'</div><br>'+list(accounts,(a,i)=>'<div class="p-line"><div><b>'+net(a.network)+' · '+esc(a.name)+'</b> '+tag(a.status,a.status!=='conectada')+'<br><small>'+esc(a.permissions)+' · '+date(a.last_sync)+'</small></div>'+btn('disconnect','Desconectar',i)+'</div>','Nenhuma conta conectada. Escolha uma rede abaixo.'))+
+ card('TikTok · autorização oficial','<p>Crie um aplicativo Desktop no TikTok for Developers, adicione Login Kit, Content Posting API e Display API, habilite os escopos escolhidos e registre este retorno no Login Kit:</p><p><code>http://127.0.0.1:8765/oauth/tiktok</code> '+btn('copyRedirect','Copiar URI')+'</p><div class="p-tools">'+field('ttKey','Client Key','','password','autocomplete="off" spellcheck="false"')+field('ttSecret','Client Secret','','password','autocomplete="new-password" spellcheck="false"')+'</div>'+box('ttUpload','Enviar rascunhos (video.upload)',true)+box('ttMetrics','Consultar métricas (video.list)',true)+btn('ttAuth','Conectar TikTok','',true)+'<p><small>Autorize no próprio TikTok. O envio é um rascunho na caixa de entrada, não publicação pública automática. Sandbox e análise do aplicativo podem limitar os testes.</small></p>'+link('https://developers.tiktok.com/','Portal TikTok for Developers'))+
+ card('Instagram, Facebook ou token existente','<p>Use uma conta profissional e um token oficial obtido na plataforma. Um token de Página do Facebook pode identificar o Instagram profissional vinculado, quando autorizado.</p><div class="p-tools">'+select('tokenNetwork','Rede',[['instagram','Instagram profissional'],['facebook','Facebook / Instagram vinculado'],['tiktok','TikTok (Access Token)']])+field('tokenSlot','Número da credencial (contas adicionais)',1,'number','min="1" max="20"')+field('tokenValue','Access Token','','password','autocomplete="new-password" spellcheck="false"')+'</div>'+btn('addToken','Validar e conectar','',true)+'<p><small>O aplicativo verifica a identidade retornada pela API. A publicação exige permissões adicionais. Instagram com token próprio requer URL HTTPS pública do MP4; o Cortes Studio não hospeda o arquivo.</small></p>')+
+ card('Muse.IA','<p>Você pode exportar o MP4 e copiar a legenda no Cortes Studio para publicar ou agendar no Muse. A integração automática com o Muse ainda depende de uma API oficial compatível. Nenhuma conta será conectada sem sua autorização.</p>'+btn('go','Abrir cortes','review')+' · '+link('https://muse.ai/','Abrir Muse'))+
+ card('Segurança e YouTube','<p>No Windows, tokens e credenciais são protegidos pelo cofre DPAPI local. Em outros sistemas, duram apenas a sessão. Não são exibidos nos painéis ou enviados ao GitHub.</p><p>YouTube: ative a Data API, salve o JSON OAuth Desktop em dados/google-desktop.json e use Conectar YouTube. Tokens já configurados por variáveis do Windows continuam compatíveis.</p>')
+}
 function automation(){let a=data.automation||{};return card('Como o estúdio deve trabalhar','<div class="p-tools">'+select('mode','Modo',[['manual','Manual'],['semi','Semiautomático'],['auto','Avançado']],a.mode)+field('daily','Limite diário de cortes',a.daily,'number','min="1"')+field('interval','Intervalo em minutos',a.interval,'number')+field('reserve','Espaço livre mínimo (GB)',a.reserve||5,'number','min="1" max="200"')+'</div><p>Use o modo manual para pesquisar sob demanda. Nos modos automáticos, revise as fontes autorizadas e configure os alertas de continuação. A publicação sempre exige aprovação.</p><div class="row">'+btn('automation','Salvar preferências','',true)+btn('go','Gerenciar streamers','streamers')+btn('go','Configurar alertas','growth')+'</div><p>Deixe o computador e o programa ligados para executar as tarefas locais.</p>')}
 
 function distribution(){
  const choices=clips.filter(x=>x.status==='aprovado'||x.status==='revisao');
  return card('1. Escolha os cortes','<div class="row">'+field('limit','Quantidade',5,'number','min="1" list="p-sizes"')+'<datalist id="p-sizes"><option>5</option><option>10</option><option>15</option><option>20</option><option>30</option></datalist>'+btn('pick','Selecionar aprovados')+btn('clear','Limpar')+btn('approve','Aprovar selecionados')+'</div><div class="p-scroll">'+(choices.map(x=>'<div class="p-line"><label class="p-select" style="flex:1"><input type="checkbox" class="p-clip" value="'+Number(x.id)+'"><span>'+esc(x.title)+'<br><small>#'+Number(x.id)+' · '+(x.status==='aprovado'?'Aprovado':'Para avaliar')+'</small></span></label><a href="/video/'+Number(x.id)+'" target="_blank" rel="noopener">Assistir</a></div>').join('')||empty('Gere cortes na biblioteca para começar.'))+'</div>')+
- card('2. Defina os destinos',accounts.map((a,i)=>a.status==='conectada'?box('acct'+i,a.name+' · '+a.network+(a.network==='tiktok'?' · Caixa de entrada':'')):'').join('')||btn('go','Conectar contas','accounts',true))+
+ card('2. Defina os destinos',accounts.map((a,i)=>a.status==='conectada'&&!(a.network==='tiktok'&&a.can_upload===false)?box('acct'+i,a.name+' · '+a.network+(a.network==='tiktok'?' · Caixa de entrada':'')):'').join('')||btn('go','Conectar contas','accounts',true))+
  card('3. Organize os envios','<div class="p-tools">'+select('split','Distribuição',[['all','Todos em cada conta'],['split','Dividir entre contas']])+select('strategy','Estratégia',[['smart','Inteligente'],['intensive','Intensiva'],['custom','Personalizada'],['now','Agora · 1 por conta']])+field('start','Dia inicial',day(now()),'date')+field('days','Período em dias',7,'number','min="1" max="365" list="p-periods"')+'<datalist id="p-periods"><option>1</option><option>3</option><option>7</option><option>15</option><option>30</option></datalist>'+field('gap','Intervalo mínimo (min)',60,'number','min="15" max="1440"')+field('daily','Máximo diário por conta',5,'number','min="1" max="30"')+'</div><div id="p-custom" hidden>'+field('hours','Horários personalizados em Brasília','12:00,16:30')+'</div><p id="p-count"></p>'+btn('plan','Revisar distribuição','',true)+' '+btn('go','Consultar horários','hours'))+'<div id="p-plan"></div>'
 }
 const selected=()=>all('.p-clip:checked').map(x=>Number(x.value)),targets=()=>accounts.filter((a,i)=>check('acct'+i)).map(a=>a.id);
@@ -278,8 +283,11 @@ function growthResults(){
  }).join('')||empty('Sem vídeos neste período. Confira o filtro e a conexão das contas.')
 }
 function radarPanel(){
- let rows=radar.items||[];
- return card('Top 10 por rede e métrica','<div class="p-tools">'+select('kind','Ranking',['Streamers','Jogos','Vídeos','Assuntos','Oportunidades','Conteúdos','Formatos'])+select('window','Janela',['1h','24h','7d','30d'],'24h')+filter('platform','Rede',rows)+filter('country','País',rows)+filter('language','Idioma',rows)+filter('category','Nicho',rows)+'</div>'+btn('radarSync',radar.busy?'Consulta em curso':'Pesquisar agora','',true)+' '+btn('go','Ver gravações','streamers')+'<p>Amostra parcial das fontes disponíveis. Os filtros restringem os itens coletados. As variações exigem pelo menos duas medições.</p>')+'<div id="p-results"></div>'+card('Fontes e cobertura',list(radar.sources||[],x=>'<b>'+link(x.url,x.name)+'</b> · '+esc(x.status)+'<br><small>'+date(x.updated)+'</small>'))
+ let rows=radar.items||[],configured=radar.credentials||{};
+ const secretField=(key,title)=>field('radar-'+key,title,'','password','autocomplete="new-password" spellcheck="false" placeholder="'+(configured[key]?'Configurada • deixe em branco para manter':'Cole a credencial')+'"');
+ const provider=(name,fields)=>'<details><summary>'+esc(name)+' · '+(fields.every(([key])=>configured[key])?'Credenciais presentes':'Configurar')+'</summary><div class="p-tools">'+fields.map(([key,title])=>secretField(key,title)).join('')+'</div>'+btn('radarKeys','Salvar credenciais',name,true)+'</details>';
+ return card('Top 10 por rede e métrica','<div class="p-tools">'+select('kind','Ranking',['Streamers','Jogos','Vídeos','Assuntos','Oportunidades','Conteúdos','Formatos'])+select('window','Janela',['1h','24h','7d','30d'],'24h')+filter('platform','Rede',rows)+filter('country','País',rows)+filter('language','Idioma',rows)+filter('category','Nicho',rows)+'</div>'+btn('radarSync',radar.busy?'Consulta em curso…':'Pesquisar agora','',true)+' '+btn('go','Ver gravações','streamers')+'<p role="status" id="p-radarStatus">'+(radar.busy?'Pesquisando fontes. Os resultados serão atualizados automaticamente.':'Amostra parcial. Os filtros atuam sobre dados coletados; país do streamer só é informado quando confirmado. As variações exigem duas medições.')+'</p>')+'<div id="p-results"></div>'+card('Fontes e cobertura',list(radar.sources||[],x=>'<b>'+link(x.url,x.name)+'</b> · '+esc(x.status)+'<br><small>Última leitura com dados: '+date(x.updated)+(x.checked?' · Última tentativa: '+date(x.checked):'')+'</small>'))+
+ card('Credenciais de pesquisa','<p>Configure as fontes sem usar o CMD. As chaves ficam no Windows; salvar não comprova o acesso até pesquisar.</p>'+provider('YouTube',[['CORTES_YOUTUBE_API_KEY','YouTube Data API Key']])+provider('Twitch',[['CORTES_TWITCH_CLIENT_ID','Client ID'],['CORTES_TWITCH_TOKEN','Access Token']])+provider('Kick',[['CORTES_KICK_TOKEN','Access Token']])+'<small>Google Trends não exige chave. TikTok e Instagram não oferecem um ranking global de streamers via estas integrações.</small>')
 }
 function radarResults(){
  const groups=new Map();
@@ -292,12 +300,13 @@ function reports(){return card('Resumo dos últimos sete dias',list(growth.repor
 const renderers={overview,radar:radarPanel,streamers,distribution,calendar,hours,growth:growthPanel,reports,accounts:connections,automation};
 function repaint(){if(tab==='growth')growthResults();if(tab==='radar')radarResults();if(tab==='calendar')cal();if(tab==='distribution')count()}
 window.openPro=async t=>{
+ const saved=tab==='radar'&&t==='radar'?Object.fromEntries(['kind','window','platform','country','language','category'].map(k=>[k,v(k)])):{};
  const id=++seq;tab=t;root.hidden=!t;if(!t)return;
  root.innerHTML='<p role="status">Carregando…</p>';
  try{
  const r=await fetch('/api/pro',{headers:{'X-Token':token},cache:'no-store'}),d=await r.json();if(id!==seq)return;if(!r.ok)throw Error(d.error||'Dados indisponíveis');
  data=d;dist=d.distribution;pubs=dist.publications||[];accounts=d.accounts;growth=d.growth;radar=d.radar;clips=state.clips||[];plan=[];
- root.innerHTML='<div class="p-head"><div><small>CORTES STUDIO　 /　 BRASÍLIA</small><h2>'+titles[t]+'</h2></div>'+btn('reload','Atualizar')+'</div>'+renderers[t]();repaint()
+ root.innerHTML='<div class="p-head"><div><small>CORTES STUDIO　 /　 BRASÍLIA</small><h2>'+titles[t]+'</h2></div>'+btn('reload','Atualizar')+'</div>'+renderers[t]();for(const [key,value] of Object.entries(saved)){let el=q('#p-'+key);if(el&&[...el.options].some(o=>o.value===value))el.value=value}repaint()
  }catch(e){if(id===seq)root.innerHTML=empty(e.message)+btn('reload','Tentar novamente')}
 };
 root.onchange=e=>{if(tab==='distribution'&& !e.target.closest('#p-plan')){q('#p-plan').replaceChildren();plan=[]}if(!e.target.closest('details'))repaint()};
@@ -310,6 +319,18 @@ root.onclick=async e=>{
  try{
  let body=null;
  if(a==='auth'){let r=await api({action:'social',cmd:'auth'});if(/^https:\/\/accounts\.google\.com\//.test(r.url)){q('.p-head').insertAdjacentHTML('afterend',card('Autorização Google',link(r.url,'Abrir o Google em nova aba')+'<p>Depois de autorizar, clique em Atualizar.</p>'));window.open(r.url,'_blank','noopener')}return}
+ if(a==='copyRedirect'){await navigator.clipboard.writeText('http://127.0.0.1:8765/oauth/tiktok');toast('URI copiada.');return}
+ if(a==='ttAuth'){
+  let r=await api({action:'social',cmd:'tiktok_auth',client_key:v('ttKey'),client_secret:v('ttSecret'),upload:check('ttUpload'),metrics:check('ttMetrics')});
+  q('#p-ttKey').value='';q('#p-ttSecret').value='';
+  if(/^https:\/\/www\.tiktok\.com\/v2\/auth\/authorize\/\?/.test(r.url)){q('.p-head').insertAdjacentHTML('afterend',card('Autorização TikTok',link(r.url,'Abrir TikTok para autorizar')+'<p>Conclua a autorização, volte ao estúdio e clique em Atualizar.</p>'));window.open(r.url,'_blank','noopener')}
+  return
+ }
+ if(a==='addToken')body={action:'social',cmd:'add_token',network:v('tokenNetwork'),slot:+v('tokenSlot'),token:v('tokenValue')};
+ if(a==='radarKeys'){
+  body={action:'radar',cmd:'credentials',provider:i};
+  for(const key of Object.keys(radar.credentials||{})){const value=v('radar-'+key);if(value)body[key]=value}
+ }
  if(a==='sync')body={action:'social',cmd:'sync'};
  if(a==='disconnect'&&confirm('Desconectar a conta? Verifique os envios agendados.'))body={action:'social',cmd:'disconnect',id:accounts[i].id};
  if(a==='automation')body={action:'automation',mode:v('mode'),daily:+v('daily'),interval:+v('interval'),reserve:+v('reserve')};
@@ -325,7 +346,7 @@ root.onclick=async e=>{
  if(a==='growthSave')body={action:'growth',cmd:'settings',requests:+v('requests'),score:+v('score'),parts:+v('parts'),auto:check('auto')};
  if(a==='cta'){await navigator.clipboard.writeText(growth.rows[i].cta);toast('Chamada copiada. Cole na frase de abertura ou na legenda da postagem.')}
  if(a==='continue'&&confirm('Gerar '+v('parts')+' parte(s) para revisão?'))body={action:'growth',cmd:'continue',clip_id:growth.rows[i].clip_id,count:+v('parts')};
- if(a==='radarSync')body={action:'radar',cmd:'refresh'};
+ if(a==='radarSync'){body={action:'radar',cmd:'refresh'};radarPollUntil=Date.now()+180000;}
  if(a==='queue')body={action:'radar',cmd:'queue',url:radar.videos[i].url};
  if(a==='allow'){let profile_id=state.config.profiles[i].id,grant=!radar.allowed.includes(profile_id);if(confirm(grant?'Confirmo que tenho autorização para produzir cortes deste canal. Liberar a produção?':'Revogar autorização do canal?'))body={action:'radar',cmd:'allow',profile_id,confirmed:grant}}
  if(body){
@@ -338,6 +359,7 @@ root.onclick=async e=>{
  }catch(err){toast(err.message)}finally{busy=false;b.disabled=false}
 };
 setInterval(()=>{if(!document.hidden&&tab==='overview'&&!busy&&!root.contains(document.activeElement))openPro(tab)},60000)
+setInterval(()=>{if(!document.hidden&&tab==='radar'&&!busy&&(radar.busy||Date.now()<radarPollUntil)&&!root.querySelector('details[open]')&&!root.querySelector('input:focus')){openPro(tab).then(()=>{if(!radar.busy&&Date.now()<radarPollUntil)radarPollUntil=0})}},2500)
 })();
 </script>
 

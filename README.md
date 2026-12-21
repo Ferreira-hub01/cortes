@@ -1,4 +1,18 @@
-# Cortes Studio · 0.11.0
+# Cortes Studio · 0.11.1
+
+## Atualização 0.11.1 — conexões e radar
+
+- **Contas conectadas:** OAuth Desktop oficial do TikTok, com state de uso único, PKCE (SHA-256 hexadecimal, conforme a documentação do TikTok), escopos consentidos, troca de código e rotação de refresh token. Não usa credenciais do navegador do usuário. Registre exatamente `http://127.0.0.1:8765/oauth/tiktok` no Login Kit Desktop. No Sandbox, adicione a conta de teste e use as credenciais correspondentes. Marque métricas e/ou rascunhos apenas se os escopos estiverem habilitados no app.
+- **TikTok:** a integração envia rascunhos aprovados para finalização na própria rede, não publica publicamente de forma autônoma. Sandbox, análise do aplicativo e políticas da plataforma podem limitar a publicação. Consulte [Login Kit Desktop](https://developers.tiktok.com/docs/en/login-kit-desktop), [Sandbox](https://developers.tiktok.com/docs/en/add-a-sandbox) e [upload de rascunhos](https://developers.tiktok.com/docs/en/content-posting-api-get-started-upload-content).
+- **Instagram/Facebook:** campos de Access Token na interface, verificação do perfil e suporte à conta profissional vinculada à Página. A identidade validada não comprova permissão para publicar ou ler métricas. O fluxo Instagram Login por URL ainda requer MP4 em HTTPS público; a alternativa Facebook Login com Página pode enviar arquivos diretamente.
+- **Muse:** opção de fluxo manual com exportação do MP4 e legenda; não há envio automático por uma API Muse verificada.
+- **Radar:** configuração de chaves na interface; a chave já instalada no Windows permanece compatível. Nova amostra de lives públicas de jogos via YouTube Data API, com classificação por audiência simultânea observada e agrupamento por canal. Consulta de lives separada dos vídeos populares, limitada a uma por hora para conservar a cota. Resultados parciais e falhas aparecem por fonte, com horário da tentativa e da última leitura com dados. Os filtros atuam sobre até 50 itens de cada grupo antes do Top 10; país desconhecido não é presumido como Brasil. A interface acompanha consultas manuais sem precisar pressionar Atualizar.
+- **Segurança:** tokens e chaves digitados no aplicativo são guardados no Windows por DPAPI em `dados`; nos demais sistemas são somente de sessão. Não são retornados pelos endpoints de estado nem registrados no SQLite. As variáveis de ambiente anteriores continuam aceitas. A desconexão remove o vínculo local; revogue também no portal da plataforma.
+- **Estabilidade:** conexões SQLite usadas em blocos de contexto são fechadas após commit/rollback. Nenhum corte, configuração de marca, agendamento ou arquivo de entrada/saída deve ser substituído pelo atualizador.
+- **Validação:** testes automatizados de OAuth com respostas simuladas, credenciais, estados, falha parcial e ranking; para publicação real é necessário validar cada conta no Windows. O radar nunca inventa resultados e não oferece acesso global às tendências TikTok/Instagram pelas APIs utilizadas.
+
+---
+
 
 Estúdio local para Windows com Python 3.11, FFmpeg e FFprobe. O usuário mantém as fontes e os arquivos de saída no computador.
 
