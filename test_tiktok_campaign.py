@@ -121,6 +121,38 @@ class CampaignIntegration(unittest.TestCase):
             app.campaign_tick()
             self.client.upload_video.assert_not_called()
             self.client.create_post.assert_not_called()
+    def test_private_draft_only_once(self):
+        self.client.list_channels.return_value=[dict(id=slug,organizationId='org',name=slug,service='tiktok',isDisconnected=False,isLocked=False,isQueuePaused=False,allowedActions=['scheduleUpdates']) for slug in ('male','female','general')]
+        self.client.create_post.return_value={'id':'draft1','channelId':'general','status':'draft'}
+        self.client.get_post.return_value={'id':'draft1','channelId':'general','status':'draft'}
+        with patch.object(app,'HOMOLOGATION',True),patch.object(app,'_draft_generate',side_effect=lambda path:path.write_bytes(b'synthetic')):
+            self.action('key',key='private')
+            self.action('organization',organization_id='org')
+            self.action('bind_all',mappings=[{'profile_id':i,'channel_id':slug} for i,slug in enumerate(('male','female','general'),1)],confirmed=True)
+            d=self.action('draft_prepare')
+            fields={'confirmed':True,'channel_id':'general','sha256':d['sha256']}
+            with self.assertRaises(ValueError):self.action('draft_send',**(fields|{'channel_id':'male'}))
+            with self.assertRaises(ValueError):self.action('draft_send',**(fields|{'confirmed':False}))
+            self.client.upload_video.assert_not_called()
+            self.assertEqual(self.action('draft_send',**fields)['status'],'draft')
+            self.assertTrue(self.client.create_post.call_args.kwargs['draft'])
+            self.assertNotIn('due_at',self.client.create_post.call_args.kwargs)
+            self.assertEqual(self.client.create_post.call_args.args[0],'general')
+            with self.assertRaises(ValueError):self.action('draft_send',**fields)
+            self.client.create_post.assert_called_once()
+            self.assertFalse(app.campaign_state()['queue'])
+    def test_private_draft_ambiguous_never_retried(self):
+        self.client.list_channels.return_value=[dict(id=slug,organizationId='org',name=slug,service='tiktok',isDisconnected=False,isLocked=False) for slug in ('male','female','general')]
+        self.client.create_post.side_effect=app.BufferAmbiguousError('timeout')
+        with patch.object(app,'HOMOLOGATION',True),patch.object(app,'_draft_generate',side_effect=lambda path:path.write_bytes(b'synthetic')):
+            self.action('key',key='private')
+            self.action('organization',organization_id='org')
+            self.action('bind_all',mappings=[{'profile_id':i,'channel_id':slug} for i,slug in enumerate(('male','female','general'),1)],confirmed=True)
+            d=self.action('draft_prepare')
+            fields={'confirmed':True,'channel_id':'general','sha256':d['sha256']}
+            self.assertEqual(self.action('draft_send',**fields)['status'],'needs_review')
+            with self.assertRaises(ValueError):self.action('draft_send',**fields)
+            self.client.create_post.assert_called_once()
     def test_invalid_media_never_enqueued(self):
         self.connect()
         with patch.object(app,'probe',return_value={'streams':[],'format':{'duration':'3'}}):

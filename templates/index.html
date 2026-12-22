@@ -393,7 +393,7 @@ function renderCampaigns(){
  let d=campaignData,settings=d.settings||{},profiles=d.profiles||[],rows=d.queue||[];
  campaignsPanel.replaceChildren();
  let title=el('div',undefined,'row');title.append(el('h1','Central TikTok'),cButton('Atualizar',cReload,true),cLink('Abrir Buffer','https://publish.buffer.com/'));campaignsPanel.append(title,el('p','Três perfis independentes · Meta de 1.000 seguidores por perfil · Agendamento com revisão e direitos de uso.'));
- if(d.homologation)campaignsPanel.append(el('div','MODO DE HOMOLOGAÇÃO — somente consultas e configuração local. Nenhum worker de envio ativo.','card'));
+ if(d.homologation)campaignsPanel.append(el('div','MODO DE HOMOLOGAÇÃO — consultas e teste privado opcional. Nenhum worker de publicação ativo.','card'));
  let connection=el('div',undefined,'card');connection.append(el('h2','1. Conectar Buffer'),el('p',d.has_key?'Chave configurada localmente (não exibida).':'Crie a conta grátis no Buffer, conecte os três TikToks e gere uma chave em Settings → API. Não envie a chave pelo chat.'));
  let k=cInput('password','','Chave da API Buffer');k.autocomplete='off';
  let kr=el('div',undefined,'row');kr.append(k,cButton('Verificar e guardar',async()=>{
@@ -451,7 +451,17 @@ function renderCampaigns(){
   let mine=rows.filter(x=>x.profile_id===p.id);box.append(el('small',mine.filter(x=>x.status==='queued').length+' na fila · '+mine.filter(x=>x.status==='scheduled').length+' aceitos como agendamento · '+mine.filter(x=>x.status==='needs_review').length+' a conferir'));cards.append(box);
  }
  campaignsPanel.append(cards);
- if(d.homologation){campaignsPanel.append(el('p','Após conferir os três destinos, feche a homologação. Nenhuma fila foi iniciada e a versão estável não foi modificada.'));return}
+ if(d.homologation){
+  let test=el('div',undefined,'card');test.append(el('h2','Teste privado do Buffer — Achadinhos'),el('p','Vídeo sintético de 6 segundos, sem produto ou conteúdo real. Somente rascunho; não haverá agendamento. Confira a prévia e o @ antes de enviar.'));
+  const draft=d.draft_test||{};
+  if(!draft.status||draft.status==='prepared')test.append(cButton('Preparar vídeo de teste',async()=>{await cAction('draft_prepare');await cReload()},true));
+  if(draft.status==='prepared'){
+   let v=el('video');v.src='/video/buffer-private-test?v='+encodeURIComponent(draft.sha256);v.controls=true;v.preload='metadata';v.style.maxHeight='360px';v.style.maxWidth='100%';test.append(v,el('p','Destino: '+draft.handle+' · '+draft.caption));
+   const [label,confirmTest]=cCheck('Conferi a prévia e o destino; autorizo apenas um rascunho privado, sem publicar.');
+   test.append(label,cButton('Enviar somente como rascunho',async()=>{if(!confirmTest.checked)throw Error('Confirme a prévia e o destino.');await cAction('draft_send',{confirmed:true,channel_id:draft.channel_id,sha256:draft.sha256});await cReload()}));
+  }else if(draft.status){test.append(el('p',draft.message||'Tentativa anterior registrada; confira o Buffer antes de qualquer ação.'),cLink('Conferir no Buffer','https://publish.buffer.com/'));if(draft.remote_id)test.append(el('small','ID informado pelo Buffer: '+draft.remote_id))}
+  campaignsPanel.append(test,el('p','Nenhuma fila automática foi iniciada; versão estável intacta.'));return
+ }
  let radar=el('div',undefined,'card');radar.append(el('h2','2. Radar dos três nichos'),el('p','Busca de referências no YouTube Data API. Nenhuma referência dá autorização automática para recortar ou repostar. O radar diário roda a partir das 07h (Brasília) com o programa aberto.'));
  radar.append(cButton(settings.radar_enabled?'Desativar radar diário':'Ativar radar diário',async()=>{let r=await cAction('radar_enabled',{enabled:!settings.radar_enabled});toast(r.message);await cReload()},true));
  if(!d.has_youtube_key)radar.append(el('p','Configure a chave YouTube no menu Radar de tendências. O radar não baixa vídeos.'));

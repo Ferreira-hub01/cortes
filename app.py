@@ -11,7 +11,7 @@ for name in ('entrada','saida'): (ROOT/name).mkdir(exist_ok=True)
 TOKEN=secrets.token_urlsafe(32)
 STOP=threading.Event(); WAKE=threading.Event(); MODEL=None; MODEL_NAME=None
 PROGRESS={}; PROGRESS_LOCK=threading.RLock(); CONFIG_LOCK=threading.RLock(); UPDATE_REQUEST=threading.Event()
-VERSION='0.12.2'
+VERSION='0.12.3'
 HOMOLOGATION='--homologar' in sys.argv
 CFG=ROOT/'config.json'
 DEFAULT={'channel_id':'UCnYjd7cPNluC7Hi9AZrBNMw','monitor':False,'paused':False,'poll_minutes':30,'max_sources_per_day':1,'clips_per_video':3,'model':'small','max_source_minutes':30,'source_credit':'LOUD Coringa · @LOUDCoringa','permission':'Autorização informada pelo usuário; condições não verificadas pelo aplicativo.'}
@@ -2267,6 +2267,67 @@ def _campaign_validate_media(path):
   raise ValueError('Não foi possível validar a mídia com FFprobe. Gere ou confira o MP4.') from None
  return {'duration':round(duration,2),'width':int(video['width']),'height':int(video['height'])}
 
+# A single, synthetic, clearly labelled private test. No scheduler or real clip.
+_TEST_CAPTION='TESTE PRIVADO DE INTEGRACAO — NAO PUBLICAR'
+def _draft_path():return DATA/'buffer-test-private.mp4'
+def _draft_state():
+ path=DATA/'buffer-test-private.json'
+ if not path.exists():return {}
+ try:
+  value=json.loads(path.read_text(encoding='utf-8'))
+  if not isinstance(value,dict) or value.get('status') not in ('prepared','sending','draft','needs_review'):raise ValueError()
+  return value
+ except (ValueError,OSError):return {'status':'needs_review','message':'Registro indisponível; confira o Buffer. Nenhum reenvio.'}
+def _draft_save(state):
+ from pilot_updater import replace_bytes
+ replace_bytes(DATA/'buffer-test-private.json',json.dumps(state,ensure_ascii=False).encode())
+def _draft_destination():
+ profiles=campaign_profiles.list_profiles(campaign_db())
+ if not HOMOLOGATION or campaign_settings()['enabled'] or len(profiles)!=3 or any(not p['paused'] or not p.get('buffer_channel_id') for p in profiles) or len({p['buffer_channel_id'] for p in profiles})!=3:
+  raise ValueError('Homologue e mantenha pausados os três destinos primeiro.')
+ return next(p for p in profiles if p['slug']=='achadinhos')
+def _draft_generate(path):
+ # Use a local font, not third-party media or a paid generation service.
+ font=next((f for f in [Path(os.environ.get('WINDIR','C:/Windows'))/'Fonts'/'arial.ttf',Path('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf')] if f.is_file()),None)
+ if font is None:raise ValueError('Fonte local para o vídeo de teste não encontrada.')
+ with tempfile.TemporaryDirectory(dir=DATA) as d:
+  tmp=Path(d);shutil.copyfile(font,tmp/'font.ttf')
+  vf="drawtext=fontfile=font.ttf:text=TESTE PRIVADO:fontcolor=white:fontsize=64:x=(w-tw)/2:y=(h-th)/2-75,drawtext=fontfile=font.ttf:text=NAO PUBLICAR:fontcolor=white:fontsize=52:x=(w-tw)/2:y=(h-th)/2+45"
+  run(['ffmpeg','-nostdin','-y','-f','lavfi','-i','color=c=0x182433:s=720x1280:r=25:d=6','-f','lavfi','-i','anullsrc=r=44100:cl=stereo','-vf',vf,'-t','6','-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart','test.mp4'],60,cwd=tmp)
+  _campaign_validate_media(tmp/'test.mp4')
+  (tmp/'test.mp4').replace(path)
+def _draft_prepare():
+ p=_draft_destination();old=_draft_state()
+ if old and old.get('status')!='prepared':raise ValueError('Já houve tentativa; confira o resultado no Buffer.')
+ org=_campaign_org();channel=_campaign_channel(_campaign_client(),org,p['buffer_channel_id'])
+ _draft_generate(_draft_path())
+ state={'status':'prepared','channel_id':str(channel['id']),'handle':str(channel.get('name') or channel.get('displayName') or ''),'organization_id':org,'sha256':hashlib.sha256(_draft_path().read_bytes()).hexdigest(),'caption':_TEST_CAPTION}
+ _draft_save(state);return state
+def _draft_send(body):
+ p=_draft_destination();state=_draft_state();org=_campaign_org()
+ if state.get('status')!='prepared' or body.get('confirmed') is not True or body.get('sha256')!=state.get('sha256') or body.get('channel_id')!=state.get('channel_id') or p['buffer_channel_id']!=state.get('channel_id') or org!=state.get('organization_id'):
+  raise ValueError('Confira o vídeo de teste e o destino; não reenvie uma tentativa anterior.')
+ client=_campaign_client();channel=_campaign_channel(client,org,p['buffer_channel_id'])
+ if str(channel.get('name') or channel.get('displayName') or '')!=state['handle']:raise ValueError('Identidade do canal mudou; gere nova prévia antes de enviar.')
+ with tempfile.TemporaryDirectory(dir=DATA) as d:
+  copy=Path(d)/'test-private.mp4';shutil.copyfile(_draft_path(),copy)
+  if hashlib.sha256(copy.read_bytes()).hexdigest()!=state['sha256']:raise ValueError('Vídeo alterado após a prévia.')
+  _campaign_validate_media(copy)
+  state['status']='sending';_draft_save(state) # Never retry, including after interruption.
+  try:
+   asset=client.upload_video(copy,org)
+   post=client.create_post(state['channel_id'],asset['id'],_TEST_CAPTION,draft=True,organization_id=org)
+   state['remote_id']=str(post['id']);_draft_save(state)
+   if post.get('status')!='draft' or post.get('channelId')!=state['channel_id']:raise ValueError('Estado ou destino não confirmado.')
+   verified=client.get_post(state['remote_id'])
+   if verified.get('status')!='draft' or verified.get('channelId')!=state['channel_id']:raise ValueError('Estado ou destino não confirmado.')
+   state.update(status='draft',message='Rascunho privado confirmado no Buffer. Não agende nem publique este vídeo.')
+  except Exception as exc:
+   if getattr(exc,'remote_id',None) and not state.get('remote_id'):state['remote_id']=str(exc.remote_id)
+   state.update(status='needs_review',message='Resultado não confirmado. Confira o Buffer; nenhum reenvio automático.')
+  _draft_save(state)
+ return state
+
 def _campaign_clip(cid):
  r,p=clip_path(cid)
  if r['status']!='aprovado' or not p.is_file():raise ValueError('Aprove um corte existente antes de agendar.')
@@ -2310,17 +2371,20 @@ def campaign_state():
  # Never return absolute paths, source-rights evidence, reservation tokens or credentials.
  safe_keys={'id','profile_id','channel_id','clip_id','caption','scheduled_at','status','remote_id','remote_status','error','created_at','is_ai_generated','is_branded_content','rights'}
  items=[{k:v for k,v in x.items() if k in safe_keys} for x in jobs]
- return {'homologation':HOMOLOGATION,'profiles':profiles,'queue':items,'settings':campaign_settings(),'has_key':bool(_secret(_CAMPAIGN_KEY)),
+ return {'homologation':HOMOLOGATION,'profiles':profiles,'queue':items,'settings':campaign_settings(),'has_key':bool(_secret(_CAMPAIGN_KEY)), 'draft_test':_draft_state() if HOMOLOGATION else {},
  'has_youtube_key':bool(_secret('CORTES_YOUTUBE_API_KEY')),
  'radar':{p['slug']:_campaign_cache(p['slug']) for p in profiles if p['slug'] in ('masculino','feminino','achadinhos')}}
 
 def campaign_action(body):
  cmd=body.get('cmd')
- if HOMOLOGATION and cmd not in ('key','organizations','organization','channels','bind','bind_all','check_connections','followers','status'):
-  raise ValueError('Modo de homologação: somente configuração local e consultas; nenhum envio ou agendamento.')
+ if not HOMOLOGATION and cmd in ('draft_prepare','draft_send'):raise ValueError('Teste exclusivo do modo de homologação.')
+ if HOMOLOGATION and cmd not in ('draft_prepare','draft_send','key','organizations','organization','channels','bind','bind_all','check_connections','followers','status'):
+  raise ValueError('Modo de homologação: somente consultas, configuração e rascunho privado explícito; nenhum agendamento.')
  if cmd=='radar':return {'result':_campaign_radar(str(body['profile_id']),True)}
  # The dedicated worker holds this same lock while contacting Buffer.
  with PRO_LOCKS[3]:
+  if cmd=='draft_prepare':return _draft_prepare()
+  if cmd=='draft_send':return _draft_send(body)
   if cmd=='key':
    key=_credential_text(body.get('key'));client=_campaign_client(key)
    orgs=client.list_organizations()
@@ -2519,6 +2583,11 @@ class Handler(BaseHTTPRequestHandler):
   if path=='/':
    self.nonce=secrets.token_urlsafe(24)
    body=(ROOT/'templates'/'index.html').read_text(encoding='utf-8').replace('__TOKEN__',TOKEN).replace('<script>',f'<script nonce="{self.nonce}">').encode();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.end_headers();self.wfile.write(body)
+  elif path=='/video/buffer-private-test':
+   try:
+    if not HOMOLOGATION or not _draft_path().is_file():raise ValueError()
+    self.serve_video(_draft_path())
+   except (ValueError,OSError):self.send({'error':'Vídeo de teste indisponível'},404)
   elif path=='/api/campaign':
    if self.headers.get('X-Token')!=TOKEN:return self.send({'error':'Acesso negado'},403)
    try:self.send(campaign_state())
