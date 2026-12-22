@@ -1,0 +1,15 @@
+{
+  "version": "0.12.2",
+  "commit": "0ca21fec9cbf048b951ed7526c16873d2abd3136",
+  "files": {
+    "app.py": "68d143de64ae865c2b254836c39c3a4d1158d706c69187b5736cc0fd6f9e1910",
+    "buffer_client.py": "fd0310e3e59267bbddf315cd796aad08fd4a802b381b311bbe91d3732c153b6a",
+    "growth_profiles.py": "a4b7663b7affb7e2087983af52ff338fa89f0858ec9cfddbadb20fc312714f2b",
+    "growth_queue.py": "439e533fe502b57d90e2b5ea12a87e1c822b83574358dc035b6d8ede11662c6b",
+    "niche_radar.py": "7e8ca7fc0a05a81fbaf5141e90a0a629e95694f7b692af787146a1064ef7b4f3",
+    "pilot_launcher.py": "95d0d772f1759df09100e758762a4293c1e03e8b072321c46e6f2739042a487e",
+    "pilot_updater.py": "9f2e15256ab06900b60f3acd07b84ac2862f265b0e77391d1c831373346a8a1a",
+    "templates/index.html": "031175af0889cb8df2c86ec4fdff23186e5183419d31a9f796e3da3fda3a11eb",
+    "updater.py": "5621e2de77ce5777b233c61b8f7c5fdb513ed860ff69cd4e50edf95ca8e5eee7"
+  }
+}
