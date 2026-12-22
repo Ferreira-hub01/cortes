@@ -11,7 +11,7 @@ class PilotLauncherTests(unittest.TestCase):
             (old/'app.py').write_text('original')
             venv=old/'.venv'/'Scripts';venv.mkdir(parents=True)
             executable=venv/'python.exe';executable.write_text('stub')
-            with patch('sys.argv',['pilot_launcher.py','--studio',str(old)]),patch.object(launcher.subprocess,'run',return_value=Mock(returncode=0)) as check,patch.object(launcher.subprocess,'call',return_value=0) as call:
+            with patch.object(launcher,'ROOT',Path(d)),patch.object(launcher.pilot_updater,'update',return_value=False),patch('sys.argv',['pilot_launcher.py','--studio',str(old)]),patch.object(launcher.subprocess,'run',return_value=Mock(returncode=0)) as check,patch.object(launcher.subprocess,'call',return_value=0) as call:
                 self.assertEqual(launcher.main(),0)
                 self.assertEqual(check.call_args.args[0][0],str(executable))
                 self.assertEqual(call.call_args.args[0],[str(executable),str(launcher.ROOT/'app.py'),'--homologar'])

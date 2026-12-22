@@ -11,7 +11,7 @@ for name in ('entrada','saida'): (ROOT/name).mkdir(exist_ok=True)
 TOKEN=secrets.token_urlsafe(32)
 STOP=threading.Event(); WAKE=threading.Event(); MODEL=None; MODEL_NAME=None
 PROGRESS={}; PROGRESS_LOCK=threading.RLock(); CONFIG_LOCK=threading.RLock(); UPDATE_REQUEST=threading.Event()
-VERSION='0.12.1'
+VERSION='0.12.2'
 HOMOLOGATION='--homologar' in sys.argv
 CFG=ROOT/'config.json'
 DEFAULT={'channel_id':'UCnYjd7cPNluC7Hi9AZrBNMw','monitor':False,'paused':False,'poll_minutes':30,'max_sources_per_day':1,'clips_per_video':3,'model':'small','max_source_minutes':30,'source_credit':'LOUD Coringa · @LOUDCoringa','permission':'Autorização informada pelo usuário; condições não verificadas pelo aplicativo.'}

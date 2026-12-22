@@ -518,7 +518,7 @@ window.proGo=async key=>{
   window.scrollTo(0,0);try{await openPro(key)}catch(e){toast(e.message)}
  }
 };
-(async()=>{await refresh();if(state.homologation){for(const b of nav.querySelectorAll('button'))if(b.dataset.tab!=='campaigns')b.hidden=true;}await proGo(state.homologation?'campaigns':'overview');setInterval(refresh,4000)})();
+(async()=>{await refresh();if(state.homologation){for(const b of nav.querySelectorAll('button'))if(b.dataset.tab!=='campaigns')b.hidden=true;}await proGo(state.homologation?'campaigns':'overview');if(state.homologation&&campaignData.has_key&&campaignData.settings?.organization_id&&new Set((campaignData.profiles||[]).map(p=>p.buffer_channel_id).filter(Boolean)).size===3){try{campaignReport=await cAction('check_connections');renderCampaigns()}catch(e){toast(e.message)}}setInterval(refresh,4000)})();
 </script>
 
 </html>

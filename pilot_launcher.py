@@ -5,6 +5,8 @@ from pathlib import Path
 import argparse
 import subprocess
 import sys
+import json
+import pilot_updater
 
 ROOT = Path(__file__).resolve().parent
 
@@ -22,6 +24,14 @@ def main():
     parser.add_argument('--studio',type=Path,help='Pasta da instalação que contém .venv.')
     args=parser.parse_args()
     studio=args.studio
+    saved=ROOT/'.pilot-studio.json'
+    if studio is None and saved.is_file():
+        try:
+            candidate=Path(json.loads(saved.read_text(encoding='utf-8'))['studio'])
+            python_executable(candidate)
+            studio=candidate
+        except (ValueError, OSError, KeyError, TypeError):
+            pass
     if studio is None:
         try:
             python_executable(ROOT)
@@ -42,8 +52,23 @@ def main():
         if check.returncode:raise ValueError('Python 3.11+ e requests são necessários. Confira o ambiente selecionado.')
     except (ValueError,OSError) as exc:
         print(str(exc));return 1
-    print('Abrindo piloto separado, sem workers de producao ou envio.')
-    print('A instalacao anterior nao sera alterada. Feche a instancia anterior antes de usar a porta 8765.')
-    return subprocess.call([str(executable),str(ROOT/'app.py'),'--homologar'],cwd=ROOT)
+    try:
+        with pilot_updater.lock(ROOT):
+            # Recovery is mandatory; never run a partially updated package.
+            pilot_updater.recover(ROOT)
+            try:
+                if pilot_updater.update(ROOT,executable):
+                    print('Atualização do piloto instalada e conferida.')
+            except Exception:
+                # Offline or bad remote package: launch current verified copy only
+                # if no interrupted transaction remains.
+                pilot_updater.recover(ROOT)
+                print('Atualização indisponível; mantendo a versão local.')
+            pilot_updater.replace_bytes(saved,json.dumps({'studio':str(studio.resolve())}).encode())
+            print('Abrindo piloto separado, sem workers de producao ou envio.')
+            print('A instalacao anterior nao sera alterada. Feche a instancia anterior antes de usar a porta 8765.')
+            return subprocess.call([str(executable),str(ROOT/'app.py'),'--homologar'],cwd=ROOT)
+    except (ValueError,OSError) as exc:
+        print('Não foi possível iniciar o piloto com segurança: '+str(exc));return 1
 
 if __name__=='__main__':sys.exit(main())
