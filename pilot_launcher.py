@@ -22,6 +22,7 @@ def python_executable(studio: Path) -> Path:
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--studio',type=Path,help='Pasta da instalação que contém .venv.')
+    parser.add_argument('--normal',action='store_true',help='Abrir o Studio completo nesta pasta, sem modo de homologação.')
     args=parser.parse_args()
     studio=args.studio
     saved=ROOT/'.pilot-studio.json'
@@ -65,9 +66,9 @@ def main():
                 pilot_updater.recover(ROOT)
                 print('Atualização indisponível; mantendo a versão local.')
             pilot_updater.replace_bytes(saved,json.dumps({'studio':str(studio.resolve())}).encode())
-            print('Abrindo piloto separado, sem workers de producao ou envio.')
+            print('Abrindo Studio completo.' if args.normal else 'Abrindo piloto separado, sem workers de producao ou envio.')
             print('A instalacao anterior nao sera alterada. Feche a instancia anterior antes de usar a porta 8765.')
-            return subprocess.call([str(executable),str(ROOT/'app.py'),'--homologar'],cwd=ROOT)
+            return subprocess.call([str(executable),str(ROOT/'app.py')]+([] if args.normal else ['--homologar']),cwd=ROOT)
     except (ValueError,OSError) as exc:
         print('Não foi possível iniciar o piloto com segurança: '+str(exc));return 1
 
