@@ -11,7 +11,8 @@ for name in ('entrada','saida'): (ROOT/name).mkdir(exist_ok=True)
 TOKEN=secrets.token_urlsafe(32)
 STOP=threading.Event(); WAKE=threading.Event(); MODEL=None; MODEL_NAME=None
 PROGRESS={}; PROGRESS_LOCK=threading.RLock(); CONFIG_LOCK=threading.RLock(); UPDATE_REQUEST=threading.Event()
-VERSION='0.11.1'
+VERSION='0.12.3'
+HOMOLOGATION='--homologar' in sys.argv
 CFG=ROOT/'config.json'
 DEFAULT={'channel_id':'UCnYjd7cPNluC7Hi9AZrBNMw','monitor':False,'paused':False,'poll_minutes':30,'max_sources_per_day':1,'clips_per_video':3,'model':'small','max_source_minutes':30,'source_credit':'LOUD Coringa · @LOUDCoringa','permission':'Autorização informada pelo usuário; condições não verificadas pelo aplicativo.'}
 if not CFG.exists(): CFG.write_text(json.dumps(DEFAULT,ensure_ascii=False,indent=2),encoding='utf-8')
@@ -233,6 +234,7 @@ def init():
  distribution_init()
  growth_init()
  radar_init()
+ campaign_init()
  with db() as c:c.execute('INSERT OR IGNORE INTO versions(version) VALUES(?)',(VERSION,))
 def log(role,message):
  with db() as c:c.execute('INSERT INTO events(role,message) VALUES (?,?)',(role,message[:1500]))
@@ -1006,13 +1008,13 @@ def bulk_approval(ids):
 def pro_state():
  return dict(automation=automation_config(),today=production_today(),accounts=social_accounts(),distribution=distribution_state(),growth=growth_state(),radar=radar_state())
 
-PRO_LOCKS=[threading.Lock() for i in range(3)]
+PRO_LOCKS=[threading.Lock() for i in range(5)]
 AUTO_PRODUCTION=threading.Lock()
 def background_task(i,name,tick,interval):
  while not STOP.is_set():
   try:
    with PRO_LOCKS[i]:
-    if i==0:tick()
+    if i in (0,3,4):tick()
     elif automation_config()['mode']!='manual':
      with AUTO_PRODUCTION:tick()
   except Exception as e:
@@ -1020,7 +1022,7 @@ def background_task(i,name,tick,interval):
   STOP.wait(interval)
 
 def start_automation():
- for i,(label,task,period) in enumerate([('Calendário',distribution_tick,15),('Crescimento',growth_tick,60),('Radar',radar_tick,60)]):
+ for i,(label,task,period) in enumerate([('Calendário',distribution_tick,15),('Crescimento',growth_tick,60),('Radar',radar_tick,60),('Campanhas TikTok',campaign_tick,30),('Radar de nichos',campaign_radar_tick,600)]):
   threading.Thread(target=background_task,args=(i,label,task,period),daemon=True).start()
 
 def guarded_update(updater):
@@ -1512,6 +1514,10 @@ def _dist_clip(c,cid):
  if not r or r[0]!='aprovado':raise ValueError(f'Aprove o corte {cid} antes de programar.')
  if not clip_path(cid)[1].is_file():raise ValueError(f'Arquivo do corte {cid} indisponível.')
 
+def _campaign_reserved(c,cid):
+ if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='growth_publication_queue'").fetchone():return False
+ return bool(c.execute("SELECT 1 FROM growth_publication_queue WHERE clip_id=? AND status!='cancelled'",(cid,)).fetchone())
+
 def _dist_slots(body,key,network,n,occupied):
  now=int(time.time());mode=body.get('mode','smart')
  gap,daily=_dist_limits(network,body)
@@ -1569,6 +1575,7 @@ def _dist_plan(c,body,accounts):
   gap,daily=_dist_limits(network,body)
   times=_dist_slots(body,key,network,len(ids),_dist_occupied(c,key))
   for cid,t in zip(ids,times):
+   if network=='tiktok' and _campaign_reserved(c,cid):raise ValueError('Este corte já está registrado na Central TikTok.')
    if c.execute("SELECT 1 FROM publications WHERE clip_id=? AND account_id=? AND status!='cancelado'",(cid,key)).fetchone():raise ValueError(f'Corte {cid} já registrado na conta. Confira o calendário.')
    label=_DIST_SLOTS[network][0]
    if (cid,label) not in texts:texts[cid,label]=make_post(cid,label,persist=False)
@@ -1605,6 +1612,7 @@ def distribution_action(body):
    key=str(row['account_id']);account=_dist_account(accounts,key);network=account['network']
    if row['network']!=network:raise ValueError('Destino alterado. Gere a prévia novamente.')
    cid=int(row['clip_id']);_dist_clip(c,cid)
+   if network=='tiktok' and _campaign_reserved(c,cid):raise ValueError('Este corte já está registrado na Central TikTok.')
    t=int(row['scheduled']);gap,daily=_dist_limits(network,row)
    if not now-300<=t<=now+731*86400:raise ValueError('Horário expirado ou fora do período permitido. Revise a programação.')
    t=max(t,now)
@@ -2151,6 +2159,382 @@ def radar_action(body):
   return {'message':'Consulta solicitada. Fontes recentes usam cache (5 min; lives do YouTube, 60 min).'}
  raise ValueError('Ação de radar inválida.')
 
+# Three independent TikTok growth campaigns. Buffer only receives explicitly
+# reviewed clips, with declared source rights and a future time. No secrets in DB/UI.
+import growth_profiles as campaign_profiles
+import growth_queue as campaign_queue
+import niche_radar
+from buffer_client import BufferClient, BufferError, BufferAmbiguousError
+
+_CAMPAIGN_KEY='CORTES_BUFFER_API_KEY'
+_CAMPAIGN_CACHE_LOCK=threading.RLock()
+
+def campaign_db():return DATA/'fila.sqlite'
+
+def campaign_settings():
+ defaults={'organization_id':'','enabled':False,'radar_enabled':False};saved=config().get('tiktok_campaign',{});return {k:saved.get(k,v) for k,v in defaults.items()}
+
+def _campaign_settings_save(**values):
+ with CONFIG_LOCK:
+  cfg=config();cfg['tiktok_campaign']={**campaign_settings(),**values};atomic_json(CFG,cfg)
+
+def campaign_init():
+ campaign_profiles.init(campaign_db())
+ campaign_queue.init(campaign_db())
+ campaign_queue.recover_processing(campaign_db())
+
+def _campaign_client(key=None):
+ key=key or _secret(_CAMPAIGN_KEY)
+ if not key:raise ValueError('Configure a chave do Buffer primeiro.')
+ return BufferClient(key)
+
+def _campaign_org(value=None):
+ org=str(value or campaign_settings()['organization_id']).strip()
+ if not org:raise ValueError('Selecione a organização do Buffer.')
+ return org
+
+def _campaign_channels(client,org):
+ # Adapter validates service and returns only available TikTok channels.
+ return client.list_channels(org,service='tiktok')
+
+def _campaign_channel(client,org,channel_id):
+ row=next((r for r in _campaign_channels(client,org) if str(r.get('id'))==str(channel_id)),None)
+ if row is None or str(row.get('organizationId'))!=org:raise ValueError('Canal TikTok não encontrado na organização autorizada.')
+ if row.get('isDisconnected') is not False or row.get('isLocked') is not False:raise ValueError('Canal desconectado, bloqueado ou sem status confirmado no Buffer.')
+ return row
+
+def _campaign_channel_report(row,org):
+ if not row:return {'connected':False,'ready_for_test':False,'reason':'Canal não localizado nesta organização.'}
+ connected=str(row.get('organizationId'))==org and row.get('isDisconnected') is False and row.get('isLocked') is False
+ actions=row.get('allowedActions')
+ permitted=isinstance(actions,list) and 'scheduleUpdates' in actions
+ queue_open=row.get('isQueuePaused') is False
+ return {'id':str(row.get('id','')), 'name':str(row.get('name') or row.get('displayName') or ''),
+  'display_name':str(row.get('displayName') or ''),'connected':connected,'queue_open':queue_open,
+  'schedule_permission':permitted,'ready_for_test':connected and queue_open and permitted,
+  'reason':('Conexão e permissão de agendamento informadas pelo Buffer.' if connected and queue_open and permitted else
+   'Confira conexão, bloqueio, fila pausada e permissões no Buffer.')}
+
+def _campaign_check_connections():
+ client=_campaign_client();org=_campaign_org()
+ channels=_campaign_channels(client,org)
+ by_id={str(x['id']):x for x in channels}
+ profiles=[]
+ for p in campaign_profiles.list_profiles(campaign_db()):
+  cid=p.get('buffer_channel_id')
+  report=_campaign_channel_report(by_id.get(str(cid)),org)
+  profiles.append({'profile_id':p['id'],'slug':p['slug'],'profile_name':p['name'],**report})
+ return {'profiles':profiles,'all_ready':len(profiles)==3 and all(x['ready_for_test'] for x in profiles),
+  'message':'Consulta de leitura concluída. Nenhum arquivo enviado, rascunho ou publicação criada.'}
+
+def _campaign_bind_all(body):
+ if body.get('confirmed') is not True:raise ValueError('Confirme os três destinos.')
+ mappings=body.get('mappings')
+ if not isinstance(mappings,list) or len(mappings)!=3 or not all(isinstance(x,dict) for x in mappings):
+  raise ValueError('Selecione exatamente três perfis.')
+ current=campaign_profiles.list_profiles(campaign_db());expected={p['id'] for p in current}
+ if len(expected)!=3 or any(type(x.get('profile_id')) is not int for x in mappings) or {x['profile_id'] for x in mappings}!=expected:
+  raise ValueError('Mapeamento inválido.')
+ ids=[str(x.get('channel_id') or '').strip() for x in mappings]
+ if not all(ids) or len(set(ids))!=3:raise ValueError('Escolha três contas TikTok distintas.')
+ org=_campaign_org();channels={str(x['id']):x for x in _campaign_channels(_campaign_client(),org)}
+ for cid in ids:
+  if not _campaign_channel_report(channels.get(cid),org)['connected']:raise ValueError('Um destino não está conectado à organização. Confira o Buffer.')
+ # Disable dispatch before changing any identity. All three bindings and observations are atomic.
+ _campaign_settings_save(enabled=False)
+ with db() as c:
+  c.execute('BEGIN IMMEDIATE')
+  for m,cid in zip(mappings,ids):
+   channel=channels[cid];handle=str(channel.get('name') or '')[:80]
+   if not re.fullmatch(r'@?[A-Za-z0-9_.-]+',handle):handle=''
+   changes={'buffer_channel_id':cid,'handle':handle,'paused':True}
+   if isinstance(m.get('name'),str) and m['name'].strip():changes['name']=m['name'].strip()
+   campaign_profiles.update_profile(c,m['profile_id'],**changes)
+   if m.get('followers') is not None:campaign_profiles.record_followers(c,m['profile_id'],m['followers'])
+ report=[{'profile_id':m['profile_id'],**_campaign_channel_report(channels[cid],org)} for m,cid in zip(mappings,ids)]
+ return {'profiles':report,'all_ready':all(x['ready_for_test'] for x in report),'message':'Três destinos vinculados e pausados. Nenhum vídeo enviado.'}
+
+def _campaign_validate_media(path):
+ if not path.is_file() or path.suffix.lower()!='.mp4' or not 0<path.stat().st_size<=1024**3:
+  raise ValueError('Corte MP4 inválido ou acima de 1 GB.')
+ try:
+  info=probe(path)
+  video=next((x for x in info.get('streams',[]) if x.get('codec_type')=='video'),{})
+  duration=float(info.get('format',{}).get('duration',0))
+  if not math.isfinite(duration) or duration<=0 or int(video.get('width',0))<=0 or int(video.get('height',0))<=0:
+   raise ValueError()
+ except Exception:
+  raise ValueError('Não foi possível validar a mídia com FFprobe. Gere ou confira o MP4.') from None
+ return {'duration':round(duration,2),'width':int(video['width']),'height':int(video['height'])}
+
+# A single, synthetic, clearly labelled private test. No scheduler or real clip.
+_TEST_CAPTION='TESTE PRIVADO DE INTEGRACAO — NAO PUBLICAR'
+def _draft_path():return DATA/'buffer-test-private.mp4'
+def _draft_state():
+ path=DATA/'buffer-test-private.json'
+ if not path.exists():return {}
+ try:
+  value=json.loads(path.read_text(encoding='utf-8'))
+  if not isinstance(value,dict) or value.get('status') not in ('prepared','sending','draft','needs_review'):raise ValueError()
+  return value
+ except (ValueError,OSError):return {'status':'needs_review','message':'Registro indisponível; confira o Buffer. Nenhum reenvio.'}
+def _draft_save(state):
+ from pilot_updater import replace_bytes
+ replace_bytes(DATA/'buffer-test-private.json',json.dumps(state,ensure_ascii=False).encode())
+def _draft_destination():
+ profiles=campaign_profiles.list_profiles(campaign_db())
+ if not HOMOLOGATION or campaign_settings()['enabled'] or len(profiles)!=3 or any(not p['paused'] or not p.get('buffer_channel_id') for p in profiles) or len({p['buffer_channel_id'] for p in profiles})!=3:
+  raise ValueError('Homologue e mantenha pausados os três destinos primeiro.')
+ return next(p for p in profiles if p['slug']=='achadinhos')
+def _draft_generate(path):
+ # Use a local font, not third-party media or a paid generation service.
+ font=next((f for f in [Path(os.environ.get('WINDIR','C:/Windows'))/'Fonts'/'arial.ttf',Path('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf')] if f.is_file()),None)
+ if font is None:raise ValueError('Fonte local para o vídeo de teste não encontrada.')
+ with tempfile.TemporaryDirectory(dir=DATA) as d:
+  tmp=Path(d);shutil.copyfile(font,tmp/'font.ttf')
+  vf="drawtext=fontfile=font.ttf:text=TESTE PRIVADO:fontcolor=white:fontsize=64:x=(w-tw)/2:y=(h-th)/2-75,drawtext=fontfile=font.ttf:text=NAO PUBLICAR:fontcolor=white:fontsize=52:x=(w-tw)/2:y=(h-th)/2+45"
+  run(['ffmpeg','-nostdin','-y','-f','lavfi','-i','color=c=0x182433:s=720x1280:r=25:d=6','-f','lavfi','-i','anullsrc=r=44100:cl=stereo','-vf',vf,'-t','6','-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart','test.mp4'],60,cwd=tmp)
+  _campaign_validate_media(tmp/'test.mp4')
+  (tmp/'test.mp4').replace(path)
+def _draft_prepare():
+ p=_draft_destination();old=_draft_state()
+ if old and old.get('status')!='prepared':raise ValueError('Já houve tentativa; confira o resultado no Buffer.')
+ org=_campaign_org();channel=_campaign_channel(_campaign_client(),org,p['buffer_channel_id'])
+ _draft_generate(_draft_path())
+ state={'status':'prepared','channel_id':str(channel['id']),'handle':str(channel.get('name') or channel.get('displayName') or ''),'organization_id':org,'sha256':hashlib.sha256(_draft_path().read_bytes()).hexdigest(),'caption':_TEST_CAPTION}
+ _draft_save(state);return state
+def _draft_send(body):
+ p=_draft_destination();state=_draft_state();org=_campaign_org()
+ if state.get('status')!='prepared' or body.get('confirmed') is not True or body.get('sha256')!=state.get('sha256') or body.get('channel_id')!=state.get('channel_id') or p['buffer_channel_id']!=state.get('channel_id') or org!=state.get('organization_id'):
+  raise ValueError('Confira o vídeo de teste e o destino; não reenvie uma tentativa anterior.')
+ client=_campaign_client();channel=_campaign_channel(client,org,p['buffer_channel_id'])
+ if str(channel.get('name') or channel.get('displayName') or '')!=state['handle']:raise ValueError('Identidade do canal mudou; gere nova prévia antes de enviar.')
+ with tempfile.TemporaryDirectory(dir=DATA) as d:
+  copy=Path(d)/'test-private.mp4';shutil.copyfile(_draft_path(),copy)
+  if hashlib.sha256(copy.read_bytes()).hexdigest()!=state['sha256']:raise ValueError('Vídeo alterado após a prévia.')
+  _campaign_validate_media(copy)
+  state['status']='sending';_draft_save(state) # Never retry, including after interruption.
+  try:
+   asset=client.upload_video(copy,org)
+   post=client.create_post(state['channel_id'],asset['id'],_TEST_CAPTION,draft=True,organization_id=org)
+   state['remote_id']=str(post['id']);_draft_save(state)
+   if post.get('status')!='draft' or post.get('channelId')!=state['channel_id']:raise ValueError('Estado ou destino não confirmado.')
+   verified=client.get_post(state['remote_id'])
+   if verified.get('status')!='draft' or verified.get('channelId')!=state['channel_id']:raise ValueError('Estado ou destino não confirmado.')
+   state.update(status='draft',message='Rascunho privado confirmado no Buffer. Não agende nem publique este vídeo.')
+  except Exception as exc:
+   if getattr(exc,'remote_id',None) and not state.get('remote_id'):state['remote_id']=str(exc.remote_id)
+   state.update(status='needs_review',message='Resultado não confirmado. Confira o Buffer; nenhum reenvio automático.')
+  _draft_save(state)
+ return state
+
+def _campaign_clip(cid):
+ r,p=clip_path(cid)
+ if r['status']!='aprovado' or not p.is_file():raise ValueError('Aprove um corte existente antes de agendar.')
+ with db() as c:
+  job=c.execute('SELECT source,title FROM jobs WHERE id=?',(r['job'],)).fetchone()
+  if not job:raise ValueError('Origem do corte indisponível.')
+ return r,p,job
+
+def _campaign_cache(slug):
+ path=DATA/('niche-radar-'+slug+'.json')
+ try:return json.loads(path.read_text(encoding='utf-8'))
+ except (OSError,ValueError):return {}
+
+def _campaign_radar(slug,force=False):
+ p=campaign_profiles.get_profile(campaign_db(),slug)
+ if not p:raise ValueError('Perfil não encontrado.')
+ slug=p['slug']
+ if slug not in ('masculino','feminino','achadinhos'):raise ValueError('Nicho sem radar específico.')
+ with _CAMPAIGN_CACHE_LOCK:
+  old=_campaign_cache(slug);now=time.time()
+  if old and old.get('status')!='missing_api_key' and now-old.get('checked_at',0)<1800:return old
+  if not force and old.get('status')!='missing_api_key' and old.get('date')==_dt.datetime.now(_BRT).date().isoformat():return old
+  result=niche_radar.search_youtube_candidates(slug,_secret('CORTES_YOUTUBE_API_KEY'),max_terms=2,max_results_per_term=5)
+  result['checked_at']=now;result['date']=_dt.datetime.now(_BRT).date().isoformat()
+  # A failed query does not overwrite the last useful list.
+  if not result.get('candidates') and old.get('candidates'):
+   result['previous_candidates']=old['candidates']
+  atomic_json(DATA/('niche-radar-'+slug+'.json'),result)
+  return result
+
+def campaign_radar_tick():
+ if not campaign_settings()['radar_enabled'] or not _secret('CORTES_YOUTUBE_API_KEY'):return
+ if _dt.datetime.now(_BRT).hour<7:return
+ for p in campaign_profiles.list_profiles(campaign_db()):
+  if p['slug'] in ('masculino','feminino','achadinhos'):
+   _campaign_radar(p['slug'])
+
+def campaign_state():
+ profiles=campaign_profiles.list_summaries(campaign_db())
+ jobs=campaign_queue.list_items(campaign_db())
+ # Never return absolute paths, source-rights evidence, reservation tokens or credentials.
+ safe_keys={'id','profile_id','channel_id','clip_id','caption','scheduled_at','status','remote_id','remote_status','error','created_at','is_ai_generated','is_branded_content','rights'}
+ items=[{k:v for k,v in x.items() if k in safe_keys} for x in jobs]
+ return {'homologation':HOMOLOGATION,'profiles':profiles,'queue':items,'settings':campaign_settings(),'has_key':bool(_secret(_CAMPAIGN_KEY)), 'draft_test':_draft_state() if HOMOLOGATION else {},
+ 'has_youtube_key':bool(_secret('CORTES_YOUTUBE_API_KEY')),
+ 'radar':{p['slug']:_campaign_cache(p['slug']) for p in profiles if p['slug'] in ('masculino','feminino','achadinhos')}}
+
+def campaign_action(body):
+ cmd=body.get('cmd')
+ if not HOMOLOGATION and cmd in ('draft_prepare','draft_send'):raise ValueError('Teste exclusivo do modo de homologação.')
+ if HOMOLOGATION and cmd not in ('draft_prepare','draft_send','key','organizations','organization','channels','bind','bind_all','check_connections','followers','status'):
+  raise ValueError('Modo de homologação: somente consultas, configuração e rascunho privado explícito; nenhum agendamento.')
+ if cmd=='radar':return {'result':_campaign_radar(str(body['profile_id']),True)}
+ # The dedicated worker holds this same lock while contacting Buffer.
+ with PRO_LOCKS[3]:
+  if cmd=='draft_prepare':return _draft_prepare()
+  if cmd=='draft_send':return _draft_send(body)
+  if cmd=='key':
+   key=_credential_text(body.get('key'));client=_campaign_client(key)
+   orgs=client.list_organizations()
+   if not orgs:raise ValueError('Nenhuma organização acessível no Buffer.')
+   current=campaign_settings()['organization_id']
+   if current and not any(str(x.get('id'))==current for x in orgs):
+    raise ValueError('A nova chave não tem acesso à organização já vinculada.')
+   _save_secrets({_CAMPAIGN_KEY:key})
+   _campaign_settings_save(enabled=False)
+   return {'organizations':orgs,'message':'Chave verificada, guardada localmente. Selecionar organização.'}
+  if cmd=='check_connections':return _campaign_check_connections()
+  if cmd=='bind_all':return _campaign_bind_all(body)
+  if cmd=='organizations':return {'organizations':_campaign_client().list_organizations()}
+  if cmd=='organization':
+   org=_campaign_org(body.get('organization_id'))
+   client=_campaign_client()
+   if not any(str(x.get('id'))==org for x in client.list_organizations()):raise ValueError('Organização não autorizada.')
+   old=campaign_settings()['organization_id']
+   if old and old!=org and any(p.get('buffer_channel_id') for p in campaign_profiles.list_profiles(campaign_db())):
+    raise ValueError('Desvincule os canais antes de trocar a organização.')
+   channels=_campaign_channels(client,org)
+   _campaign_settings_save(organization_id=org,enabled=False)
+   return {'channels':channels,'message':'Organização selecionada. Vincule cada perfil.'}
+  if cmd=='channels':return {'channels':_campaign_channels(_campaign_client(),_campaign_org())}
+  if cmd=='bind':
+   p=campaign_profiles.get_profile(campaign_db(),body['profile_id'])
+   cid=str(body.get('channel_id') or '').strip()
+   if not p:raise ValueError('Perfil inexistente.')
+   if body.get('confirmed') is not True:raise ValueError('Confirme o canal de destino.')
+   if cid:
+    channel=_campaign_channel(_campaign_client(),_campaign_org(),cid)
+    handle=str(channel.get('name') or channel.get('username') or '')[:80]
+    if not re.fullmatch(r'@?[A-Za-z0-9_.-]+',handle):handle=''
+   else:handle=''
+   if cid!=p.get('buffer_channel_id') and any(x.get('status') in ('queued','processing','needs_review','scheduled') and (x.get('status')!='scheduled' or x.get('scheduled_at',0)>time.time()) for x in campaign_queue.list_items(campaign_db(),p['id'])):
+    raise ValueError('Confira/cancele os envios pendentes antes de alterar o canal.')
+   campaign_profiles.update_profile(campaign_db(),p['id'],buffer_channel_id=cid or None,handle=handle,paused=True)
+   return {'message':'Destino salvo. Perfil pausado até ser ativado.'}
+  if cmd=='profile':
+   paused=body.get('paused')
+   if type(paused) is not bool:raise ValueError('Estado de pausa inválido.')
+   p=campaign_profiles.get_profile(campaign_db(),body['profile_id'])
+   if not p:raise ValueError('Perfil inexistente.')
+   if not paused:
+    if not p.get('buffer_channel_id'):raise ValueError('Vincule a conta antes de ativar.')
+    _campaign_channel(_campaign_client(),_campaign_org(),p['buffer_channel_id'])
+   campaign_profiles.update_profile(campaign_db(),p['id'],paused=paused,daily_limit=int(body['daily_limit']))
+   return {'message':'Perfil atualizado. Pausar não cancela publicações já agendadas no Buffer.'}
+  if cmd=='followers':
+   campaign_profiles.record_followers(campaign_db(),body['profile_id'],body['followers'])
+   return {'message':'Contagem informada registrada na data atual.'}
+  if cmd=='enabled':
+   value=body.get('enabled')
+   if type(value) is not bool:raise ValueError('Estado inválido.')
+   if value:
+    if body.get('confirmed') is not True:raise ValueError('Confirme a automação da fila aprovada.')
+    if not campaign_settings()['organization_id'] or not _secret(_CAMPAIGN_KEY):raise ValueError('Conecte o Buffer primeiro.')
+    if not any(not p['paused'] and p.get('buffer_channel_id') for p in campaign_profiles.list_profiles(campaign_db())):raise ValueError('Ative pelo menos um perfil.')
+   _campaign_settings_save(enabled=value)
+   return {'message':'Automação '+('ativada. Apenas a fila aprovada será enviada.' if value else 'pausada. Confira agendamentos remotos no Buffer.')}
+  if cmd=='radar_enabled':
+   value=body.get('enabled')
+   if type(value) is not bool:raise ValueError('Estado inválido.')
+   if value and not _secret('CORTES_YOUTUBE_API_KEY'):raise ValueError('Configure a API YouTube no Radar antes de ativar.')
+   _campaign_settings_save(radar_enabled=value)
+   return {'message':'Radar diário '+('ativado (07h, Brasília, computador ligado).' if value else 'desativado.')}
+  if cmd=='enqueue':
+   if body.get('approved') is not True:raise ValueError('Confirme a aprovação, direitos e conta antes de agendar.')
+   p=campaign_profiles.get_profile(campaign_db(),body['profile_id'])
+   if not p or not p.get('buffer_channel_id'):raise ValueError('Vincule um perfil a uma conta TikTok.')
+   if str(body.get('channel_id'))!=str(p['buffer_channel_id']):raise ValueError('Destino alterado. Atualize a página e confira a conta.')
+   cid=int(body['clip_id']);r,path,job=_campaign_clip(cid)
+   _campaign_validate_media(path)
+   scheduled_at=int(body['scheduled_at'])
+   if not time.time()+300<scheduled_at<=time.time()+86400*30:raise ValueError('Escolha um horário entre 5 minutos e 30 dias à frente (Brasília).')
+   with db() as c:
+    if c.execute("SELECT 1 FROM publications WHERE clip_id=? AND network='tiktok' AND status NOT IN ('cancelado','falhou')",(cid,)).fetchone():raise ValueError('Este corte já está registrado na distribuição TikTok anterior.')
+   row=campaign_queue.enqueue(campaign_db(),profile_id=p['id'],channel_id=p['buffer_channel_id'],clip_id=cid,
+    video_path=path,source_id=str(job['source']),rights=body['rights'],rights_evidence=body.get('rights_evidence',''),
+    caption=body.get('caption',''),scheduled_at=scheduled_at,approved=True,is_ai_generated=body.get('is_ai_generated') is True,
+    is_branded_content=body.get('is_branded_content') is True)
+   return {'id':row['id'],'message':'Corte em fila aprovada. O Buffer só receberá quando ativar a automação.'}
+  if cmd=='cancel':
+   campaign_queue.cancel(campaign_db(),int(body['id']))
+   return {'message':'Item local cancelado. Agendamentos remotos precisam ser conferidos no Buffer.'}
+  if cmd=='status':
+   item=next((r for r in campaign_queue.list_items(campaign_db()) if r['id']==int(body['id'])),None)
+   if not item or not item.get('remote_id'):raise ValueError('Sem ID de publicação remota. Confira diretamente no Buffer.')
+   result=_campaign_client().get_post(item['remote_id'])
+   status=str(result.get('status','desconhecido'))
+   if str(result.get('channelId'))!=item['channel_id']:raise ValueError('O post remoto não corresponde à conta vinculada. Confira diretamente no Buffer.')
+   if item['status'] in ('scheduled','needs_review'):campaign_queue.update_remote_status(campaign_db(),item['id'],status)
+   return {'remote_status':status,'message':'Status informado pelo Buffer: '+status}
+  raise ValueError('Ação de campanha inválida.')
+
+def campaign_tick():
+ cfg=campaign_settings()
+ if HOMOLOGATION or not cfg['enabled'] or config()['paused'] or not _secret(_CAMPAIGN_KEY):return
+ item=campaign_queue.reserve_next(campaign_db())
+ if not item:return
+ token=item['reservation_token'];iid=item['id']
+ remote='';state='failed';error='Envio não iniciado. Confira o corte e a conexão.'
+ # After create_post starts, even an unclassified exception is treated as ambiguous.
+ started=False
+ try:
+  p=campaign_profiles.get_profile(campaign_db(),item['profile_id'])
+  if not p or p['paused'] or p.get('buffer_channel_id')!=item['channel_id']:raise ValueError('Perfil pausado ou destino alterado.')
+  _,path,job=_campaign_clip(item['clip_id'])
+  if path.resolve()!=Path(item['video_path']).resolve() or str(job['source'])!=item['source_id']:raise ValueError('Corte ou origem alterados.')
+  with db() as c:
+   if c.execute("SELECT 1 FROM publications WHERE clip_id=? AND network='tiktok' AND status NOT IN ('cancelado','falhou')",(item['clip_id'],)).fetchone():raise ValueError('Envio TikTok já registrado na distribuição anterior.')
+  client=_campaign_client();org=_campaign_org()
+  _campaign_channel(client,org,item['channel_id'])
+  if item['scheduled_at']<=time.time()+120:raise ValueError('Horário próximo demais. Reagende manualmente.')
+  try:campaign_queue.validate_reservation(campaign_db(),iid,token)
+  except ValueError:
+   log('Campanhas TikTok',f'Item {iid}: reserva não liberada. Revise a fila.');return
+  if path.stat().st_size>1024**3:raise ValueError('Arquivo excede o limite de 1 GB.')
+  # Freeze the exact reviewed bytes so another editor cannot change the upload.
+  with tempfile.TemporaryDirectory(prefix='buffer-media-',dir=DATA) as temp:
+   staged=Path(temp)/'approved.mp4';shutil.copyfile(path,staged)
+   with staged.open('rb') as f:verified=hashlib.file_digest(f,'sha256').hexdigest()
+   if verified!=item['video_hash']:raise ValueError('Arquivo mudou desde a aprovação.')
+   _campaign_validate_media(staged)
+   asset=client.upload_video(staged,org)
+  if config()['paused'] or not campaign_settings()['enabled']:raise ValueError('Operação pausada durante o upload.')
+  _campaign_clip(item['clip_id'])
+  if item['scheduled_at']<=time.time()+120:raise ValueError('Horário perdido durante o upload. Reagende manualmente.')
+  # Explicit future time and always automatic publishing; manual-only features
+  # require using Buffer/TikTok directly, never falling back to an immediate send.
+  due=_dt.datetime.fromtimestamp(item['scheduled_at'],_dt.timezone.utc).isoformat().replace('+00:00','Z')
+  started=True
+  result=client.create_post(item['channel_id'],asset['id'],item['caption'],draft=False,due_at=due,
+   is_ai_generated=bool(item['is_ai_generated']),is_branded_content=bool(item['is_branded_content']),organization_id=org)
+  remote=str(result.get('id') or '')
+  if not remote:raise BufferAmbiguousError('Buffer sem identificador.')
+  state='scheduled';error=''
+ except BufferAmbiguousError as exc:
+  remote=str(exc.remote_id or '') if started else ''
+  state='needs_review';error='Resultado inconclusivo. Confira o Buffer antes de qualquer nova tentativa.'
+ except BufferError as exc:
+  state='needs_review' if getattr(exc,'ambiguous',False) else 'failed'
+  error='Confira a conta e o Buffer; nenhum reenvio automático.'
+ except Exception:
+  state='needs_review' if started else 'failed'
+  error='Confira o Buffer antes de repetir.' if started else 'Falha antes do agendamento. Confira corte, prazo e conta.'
+ campaign_queue.record_result(campaign_db(),iid,token,status=state,remote_id=remote,error=error)
+ log('Campanhas TikTok',f'Item {iid}: '+state)
+
+
 class Handler(BaseHTTPRequestHandler):
  def log_message(self,*args):pass
  def end_headers(self):
@@ -2199,6 +2583,16 @@ class Handler(BaseHTTPRequestHandler):
   if path=='/':
    self.nonce=secrets.token_urlsafe(24)
    body=(ROOT/'templates'/'index.html').read_text(encoding='utf-8').replace('__TOKEN__',TOKEN).replace('<script>',f'<script nonce="{self.nonce}">').encode();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.end_headers();self.wfile.write(body)
+  elif path=='/video/buffer-private-test':
+   try:
+    if not HOMOLOGATION or not _draft_path().is_file():raise ValueError()
+    self.serve_video(_draft_path())
+   except (ValueError,OSError):self.send({'error':'Vídeo de teste indisponível'},404)
+  elif path=='/api/campaign':
+   if self.headers.get('X-Token')!=TOKEN:return self.send({'error':'Acesso negado'},403)
+   try:self.send(campaign_state())
+   except Exception as e:
+    log('Campanhas TikTok',type(e).__name__);self.send({'error':'Campanhas indisponíveis. Reabra o aplicativo.'},500)
   elif path=='/api/pro':
    if self.headers.get('X-Token')!=TOKEN:return self.send({'error':'Acesso negado'},403)
    try:self.send(pro_state())
@@ -2206,7 +2600,7 @@ class Handler(BaseHTTPRequestHandler):
     log('Painel',type(e).__name__)
     self.send({'error':'Não foi possível consultar os módulos. Reabra o programa.'},500)
   elif path=='/api/state':
-   with db() as c:self.send({'version':VERSION,'config':config(),'jobs':[dict(r) for r in c.execute('SELECT * FROM jobs ORDER BY id DESC LIMIT 300')],'clips':[dict(r) for r in c.execute('SELECT * FROM clips ORDER BY id DESC LIMIT 2000')], 'analyses':[dict(r) for r in c.execute('SELECT * FROM analyses ORDER BY rowid DESC LIMIT 100')],'progress':progress_snapshot(),'events':[dict(r) for r in c.execute('SELECT * FROM events ORDER BY id DESC LIMIT 15')]})
+   with db() as c:self.send({'version':VERSION,'homologation':HOMOLOGATION,'config':config(),'jobs':[dict(r) for r in c.execute('SELECT * FROM jobs ORDER BY id DESC LIMIT 300')],'clips':[dict(r) for r in c.execute('SELECT * FROM clips ORDER BY id DESC LIMIT 2000')], 'analyses':[dict(r) for r in c.execute('SELECT * FROM analyses ORDER BY rowid DESC LIMIT 100')],'progress':progress_snapshot(),'events':[dict(r) for r in c.execute('SELECT * FROM events ORDER BY id DESC LIMIT 15')]})
   elif path.startswith('/api/timeline/'):
    try:self.send(timeline(int(path.rsplit('/',1)[-1])))
    except Exception as e:self.send({'error':str(e)},400)
@@ -2257,12 +2651,13 @@ class Handler(BaseHTTPRequestHandler):
    n=int(self.headers.get('Content-Length','0'))
    if not 0<n<1800000:raise ValueError('Pedido inválido')
    body=json.loads(self.rfile.read(n));action=body['action']
-   if action in ('social','growth','radar','distribution','automation','approve_many'):
+   if HOMOLOGATION and action!='campaign':raise ValueError('Modo de homologação: use exclusivamente a Central TikTok.')
+   if action in ('social','growth','radar','distribution','automation','approve_many','campaign'):
     try:
      if action=='approve_many':result=bulk_approval(body['ids'])
-     else:result={'social':social_action,'growth':growth_action,'radar':radar_action,'distribution':distribution_action,'automation':automation_save}[action](body)
+     else:result={'social':social_action,'growth':growth_action,'radar':radar_action,'distribution':distribution_action,'automation':automation_save,'campaign':campaign_action}[action](body)
      return self.send(result or {'ok':True})
-    except ValueError as err:
+    except (ValueError,BufferError) as err:
      msg=str(err)
      if re.search(r'(?i)(bearer |access_token=|client_secret=|[?&]key=)',msg):msg='Verifique as credenciais e permissões da rede.'
      return self.send({'error':msg[:400]},400)
@@ -2331,6 +2726,7 @@ class Handler(BaseHTTPRequestHandler):
     with db() as c:
      c.execute('BEGIN IMMEDIATE')
      if action!='approve':
+      if _campaign_reserved(c,int(body['id'])):raise ValueError('Confira/cancele este corte na Central TikTok antes de retirar a aprovação.')
       if c.execute("SELECT 1 FROM publications WHERE clip_id=? AND status IN ('enviando','nativo')",(int(body['id']),)).fetchone():raise ValueError('Envio em curso ou programado na plataforma. Confira a conta de destino.')
       c.execute("UPDATE publications SET status='cancelado',error='Aprovação retirada.' WHERE clip_id=? AND status IN ('agendado','falhou')",(int(body['id']),))
      c.execute('UPDATE clips SET status=? WHERE id=?',('aprovado' if action=='approve' else ('revisao' if action=='restore' else 'rejeitado'),int(body['id'])))
@@ -2339,8 +2735,13 @@ class Handler(BaseHTTPRequestHandler):
   except Exception as e:self.send({'error':str(e)},400)
 
 if __name__=='__main__':
- server=ThreadingHTTPServer(('127.0.0.1',8765),Handler);init();start_automation()
- threading.Thread(target=worker,daemon=True).start()
+ server=ThreadingHTTPServer(('127.0.0.1',8765),Handler);init()
+ if not HOMOLOGATION:
+  start_automation()
+  threading.Thread(target=worker,daemon=True).start()
+ else:
+  _campaign_settings_save(enabled=False)
+  print('HOMOLOGACAO: nenhum worker de producao ou envio ativo.')
  print('Cortes Studio: http://127.0.0.1:8765 — mantenha esta janela aberta.')
  if '--no-browser' not in sys.argv:webbrowser.open('http://127.0.0.1:8765')
  try:server.serve_forever()

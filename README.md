@@ -1,4 +1,37 @@
-# Cortes Studio · 0.11.1
+# Cortes Studio · 0.12.3 (Central TikTok · homologação)
+
+
+## Homologação segura 0.12.3 — comece aqui
+
+1. Baixe o ZIP da branch `central-tiktok-buffer` e extraia **em uma pasta nova**, nunca sobre a instalação estável. Feche a janela do Studio antigo para liberar a porta 8765.
+2. Abra **HOMOLOGAR.bat**. Se a pasta nova não tiver `.venv`, selecione a pasta do Studio antigo (onde ficam `app.py` e `.venv`). O launcher usa o Python já instalado, sem copiar o ambiente, instalar dependências, substituir o Studio ou migrar seus dados.
+O piloto 0.12.2 verifica o canal de homologação automaticamente ao abrir HOMOLOGAR.bat e memoriza a pasta do ambiente Python. Só instala versões mais novas com todos os arquivos permitidos e hashes SHA-256 conferidos, referenciados por commit fixo. Interrupções recuperam o código anterior antes de iniciar. Configuração, credenciais e dados não são substituídos. Sem internet, mantém a versão local. A versão estável não participa desse canal.
+
+3. A Central TikTok abre em modo de homologação. Cole a chave Buffer exclusivamente no campo de senha local, e escolha a organização (se houver só uma, ela é selecionada). As três contas conectadas serão listadas.
+4. Selecione o canal TikTok exato de cada perfil; se quiser, informe os nomes das marcas e as contagens de seguidores observadas. Clique **Vincular e homologar os três**. O vínculo é atômico, as contas permanecem pausadas e a leitura verifica conexão, bloqueio, fila e permissão de agendamento informada pelo Buffer.
+5. **Conferir conexões (sem enviar vídeo)** repete somente a consulta; ao reabrir o piloto com os três destinos vinculados e a chave disponível, essa consulta ocorre automaticamente. O resultado não comprova os escopos de escrita, upload real, aceitação do conteúdo ou elegibilidade de comércio. Não há worker ativo; apenas o teste privado explícito abaixo permite upload e criação de rascunho. Não abra `INICIAR.bat` para iniciar a produção até revisar a mídia e o destino.
+6. Feche o piloto para voltar à versão antiga: basta abrir o `INICIAR.bat` antigo. O manifest estável mantém 0.11.1; não foi publicado um update automático incompatível.
+
+**Teste privado 0.12.3:** com os três canais pausados e vinculados, prepare um vídeo sintético marcado “NAO PUBLICAR” no painel. Confira a prévia e o destino de Achadinhos, autorize o rascunho e confira seu status no Buffer. A tentativa é única, sem agendamento, sem conteúdo real e sem reenvio automático.
+
+O código também verifica MP4 com FFprobe antes de enfileirar e, sobre uma cópia de bytes conferida por hash, antes do envio. O agendamento futuro exige permissão informada no canal. Um teste real posterior continuará exigindo revisão explícita da mídia, direitos, conta, legenda e horário. A marcação de produtos Shop não está implementada na integração Buffer.
+
+---
+
+## Piloto 0.12.0 — Central TikTok e Buffer
+
+**Este branch é de homologação; não é uma atualização automática do canal estável.** O manifest estável permanece 0.11.1. Instale a cópia de teste em uma pasta separada (não sobrescreva a instalação em uso); use `INSTALAR.bat` se faltar o ambiente e `INICIAR.bat`. Para usar cortes existentes no piloto, feche o Studio anterior e faça uma cópia de segurança das pastas de dados/saída/entrada e da configuração, sem compartilhar credenciais. Não abra duas instâncias na porta 8765. Não migre dados de produção sem backup.
+
+- Central TikTok: Masculino, Feminino e Achadinhos, alvo de 1.000 seguidores por conta, quatro publicações diárias iniciais, limite configurável de 4–6, destino exclusivo e pausa individual. O número de seguidores é uma observação manual, não uma medição automática.
+- Buffer: crie conta e conecte os três perfis; Settings → API, gere chave com permissão de leitura de organização/canais/posts, escrita de posts e leitura/escrita de assets. No menu Central TikTok cole no campo de senha (DPAPI no Windows; sessão somente em outros sistemas), verifique organizações, escolha a organização, carregue canais e vincule cada perfil. Nunca cole a chave em mensagens ou arquivos versionados.
+- A publicação exige MP4 aprovado no Studio, destino, horário futuro, confirmação explícita dos direitos de uso e da revisão, e declaração IA/publicidade quando aplicável. O worker só envia se o perfil e a automação estiverem ativos. Agendado significa que o Buffer aceitou o pedido; a consulta de status remoto ocorre sob demanda.
+- A fila impede o mesmo arquivo (SHA-256) de entrar duas vezes, inclusive entre perfis, e evita conflito com a distribuição TikTok original. Limites locais de até 10 pendentes por canal e 4–6 por dia; não enxerga outros agendamentos feitos fora do Studio. O hash não detecta versões visualmente parecidas. Erros ou resultados ambíguos exigem conferência manual no Buffer. A fila não oferece repetição automática; cancelamentos preservam o histórico. Pausar o programa não cancela publicações já agendadas na nuvem.
+- Radar de nichos: consulta metadados de vídeos pela API YouTube Data v3 com a chave do Radar existente; cache de 30 minutos para pesquisas manuais, e consulta diária a partir das 07:00 no horário de Brasília se ativada e com o computador ligado. Não faz scraping, download de referências, publicação automática de mídia alheia ou pesquisa global de trends TikTok. Os links externos são referências manuais.
+- Primeiro teste real: um vídeo original por perfil, no horário futuro, mantendo a produção anterior intacta. Nenhuma conta real foi usada nos testes nesta etapa. A marcação de produtos Shop, elegibilidade, música nativa e efeitos continuam a requerer verificação/finalização apropriada na plataforma.
+
+[Playbook operacional completo](docs/OPERACAO_TIKTOK.md).
+
+---
 
 ## Atualização 0.11.1 — conexões e radar
 

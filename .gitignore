@@ -7,3 +7,7 @@ saida/
 backups/
 atualizacao_pendente/
 *.log
+.pilot-studio.json
+.pilot.lock
+.pilot-update/
+.pilot-update-retired-*/
